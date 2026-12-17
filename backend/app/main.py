@@ -84,6 +84,17 @@ app.add_middleware(
 )
 
 
+@app.get("/", tags=["system"])
+def root_info() -> dict[str, str]:
+    """Provide basic service discovery links at the backend root."""
+    return {
+        "service": "shiftrelay-backend",
+        "status": "ok",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/health", response_model=HealthResponse, tags=["system"])
 def health_check() -> JSONResponse:
     """Report backend, SQLite schema, and voice provider configuration status."""

@@ -3,12 +3,12 @@
 :root {
   --bg-main: #080808;
   --bg-secondary: #0d0d0d;
-  --bg-panel: #111111;
+  --bg-panel: #101010;
   --bg-hover: #181818;
-  --border-subtle: #242424;
-  --text-primary: #f5f5f5;
-  --text-secondary: #a1a1a1;
-  --text-muted: #666666;
+  --border-subtle: #2a2a2a;
+  --text-primary: #ffffff;
+  --text-secondary: #c8c8c8;
+  --text-muted: #8f8f8f;
 }
 
 @theme inline {
@@ -33,17 +33,17 @@ body {
 
 option {
   background-color: #0d0d0d;
-  color: #f5f5f5;
+  color: #ffffff;
 }
 
 ::selection {
-  background-color: #f5f5f5;
+  background-color: #ffffff;
   color: #080808;
 }
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #242424 #080808;
+  scrollbar-color: #2f2f2f #080808;
 }
 
 *::-webkit-scrollbar {
@@ -56,10 +56,10 @@ option {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #242424;
+  background: #2f2f2f;
   border-radius: 9999px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: #3a3a3a;
+  background: #474747;
 }

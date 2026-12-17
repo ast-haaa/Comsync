@@ -9,8 +9,8 @@ interface AudioWaveformProps {
 }
 
 const BAR_WEIGHTS = [
-  0.18, 0.28, 0.4, 0.54, 0.68, 0.82, 0.92, 0.98, 1.0, 0.94, 0.88, 0.84,
-  0.84, 0.88, 0.94, 1.0, 0.98, 0.92, 0.82, 0.68, 0.54, 0.4, 0.28, 0.18,
+  0.18, 0.24, 0.34, 0.45, 0.58, 0.7, 0.82, 0.92, 0.98, 1.0, 0.95, 0.9, 0.86, 0.86,
+  0.9, 0.95, 1.0, 0.98, 0.92, 0.82, 0.7, 0.58, 0.45, 0.34, 0.24, 0.18,
 ];
 
 export function AudioWaveform({ level, state, isMuted }: AudioWaveformProps) {
@@ -22,10 +22,10 @@ export function AudioWaveform({ level, state, isMuted }: AudioWaveformProps) {
       state === "awaiting_confirmation");
   const clampedLevel = isActive ? Math.max(0, Math.min(1, level)) : 0;
 
-  const outerScale = 1 + clampedLevel * 0.08;
+  const outerScale = 1 + clampedLevel * 0.085;
   const midScale = 1 + clampedLevel * 0.045;
-  const outerOpacity = state === "speaking" ? 0.65 : isActive ? 0.4 : 0.16;
-  const midOpacity = state === "speaking" ? 0.85 : isActive ? 0.55 : 0.25;
+  const outerOpacity = state === "speaking" ? 0.75 : isActive ? 0.52 : 0.26;
+  const midOpacity = state === "speaking" ? 0.92 : isActive ? 0.7 : 0.42;
 
   return (
     <div
@@ -33,40 +33,41 @@ export function AudioWaveform({ level, state, isMuted }: AudioWaveformProps) {
       aria-label={`Audio activity meter (${state})`}
     >
       <div
-        className="pointer-events-none absolute inset-0 rounded-full border border-[#242424] transition-[transform,opacity] duration-150 ease-out"
+        className="pointer-events-none absolute inset-0 rounded-full border border-[#343434] transition-[transform,opacity] duration-150 ease-out"
         style={{
           transform: `scale(${outerScale})`,
           opacity: outerOpacity,
         }}
       />
       <div
-        className="pointer-events-none absolute inset-4 rounded-full border border-[#242424] transition-[transform,opacity] duration-150 ease-out"
+        className="pointer-events-none absolute inset-4 rounded-full border border-[#3A3A3A] transition-[transform,opacity] duration-150 ease-out"
         style={{
           transform: `scale(${midScale})`,
           opacity: midOpacity,
         }}
       />
-      <div className="pointer-events-none absolute inset-8 rounded-full border border-[#242424] bg-[#0D0D0D]" />
+      <div className="pointer-events-none absolute inset-8 rounded-full border border-[#333333] bg-[#0D0D0D] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]" />
 
       <div className="relative flex h-16 items-center gap-[2.5px]" aria-hidden="true">
         {BAR_WEIGHTS.map((weight, index) => {
+          const restHeight = Math.round(5 + weight * 9);
           const dynamicHeight =
             clampedLevel > 0.015
-              ? Math.round(5 + clampedLevel * weight * 50)
-              : 4;
+              ? Math.round(restHeight + clampedLevel * weight * 42)
+              : restHeight;
           const barOpacity =
             state === "speaking"
-              ? 0.96
+              ? 1
               : isActive && clampedLevel > 0.015
-                ? 0.82
+                ? 0.92
                 : isMuted
-                  ? 0.18
-                  : 0.3;
+                  ? 0.24
+                  : 0.52;
 
           return (
             <span
               key={index}
-              className="w-[2px] rounded-full bg-[#F5F5F5] transition-[height,opacity] duration-75 ease-out"
+              className="w-[2px] rounded-full bg-[#FFFFFF] transition-[height,opacity] duration-75 ease-out"
               style={{
                 height: `${dynamicHeight}px`,
                 opacity: barOpacity,
