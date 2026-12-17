@@ -30,17 +30,16 @@ class ScriptedToolLiveSession:
         self.script_steps = list(script_steps)
         self.tool_responses: list[list] = []
         self._idx = 0
-        self._step_event = asyncio.Event()
+        self._input_queue: asyncio.Queue[None] = asyncio.Queue()
 
     async def send_realtime_input(self, **kwargs) -> None:
         return None
 
     async def send_client_content(self, **kwargs) -> None:
-        self._step_event.set()
+        self._input_queue.put_nowait(None)
 
     async def send_tool_response(self, *, function_responses) -> None:
         self.tool_responses.append(list(function_responses))
-        self._step_event.set()
 
     async def receive(self):
         if self._idx >= len(self.script_steps):
@@ -51,8 +50,7 @@ class ScriptedToolLiveSession:
         self._idx += 1
 
         if step.get("wait_for_input"):
-            self._step_event.clear()
-            await asyncio.wait_for(self._step_event.wait(), timeout=2.0)
+            await asyncio.wait_for(self._input_queue.get(), timeout=2.0)
 
         for msg in step["messages"]:
             await asyncio.sleep(0.01)

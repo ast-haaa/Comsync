@@ -34,7 +34,7 @@ At the end of a shift, staff rarely want to fill out multi-field maintenance for
 - **Clean DB Utility (`backend/scripts/manage_db.py`):** Reset database before user testing (`reset`), inspect real vs. synthetic demo counts (`status`), or load optional synthetic lab records (`seed-demo`).
 
 ### Pending / Unverified Functionality
-- **Live Gemini Live API & Microphone Audio Round-Trip:** `.env` (`GEMINI_API_KEY`) is not yet configured in the repository, so live Gemini Live voice responses and Hinglish speech recognition remain unverified on real credentials/hardware.
+- **Real Browser Microphone & Speaker Hardware Round-Trip:** Live Gemini Live API tool-calling, low-latency configuration (`ThinkingConfig(thinking_budget=0)`), and cross-session SQLite persistence have been verified via live API probes (`gemini-2.5-flash-native-audio-preview-12-2025`); interactive hardware microphone echo gating and live Hinglish voice UX in Chrome require user testing.
 - **Chrome DevTools Visual Audit:** Automated Chrome DevTools inspection could not attach (`DevToolsActivePort` disabled on host Chrome); SSR routes and builds were verified instead.
 - **Real-User Validation:** Prepared in [docs/real-user-testing.md](file:///e:/Majduri/Comsync/docs/real-user-testing.md) and marked `PENDING` until an external user completes testing.
 - **Cloud Deployment:** Not deployed to remote hosting; documented below with local demo setup.
@@ -154,7 +154,7 @@ Open `http://localhost:3000` (and `http://localhost:8000/docs` for Swagger API d
 ## Testing Commands
 
 ```powershell
-# Backend automated test suite (22 tests)
+# Backend automated test suite (27 tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
@@ -179,10 +179,10 @@ ShiftRelay has **not** been deployed to a live cloud URL yet; the recommended mi
 
 ## Known Limitations
 
-- Live Gemini Live API voice latency, Hinglish transcription accuracy, and barge-in behavior depend on account model access and network quality and remain unverified without `GEMINI_API_KEY`.
+- Intermittent upstream `1011 Internal error occurred` responses can still occur on Gemini's preview native-audio endpoint (`gemini-2.5-flash-native-audio-preview-12-2025`), and real hardware microphone acoustic-echo behavior across headsets vs laptop speakers requires browser testing.
 - SQLite is single-node; concurrent writes across many simultaneous shifts would require PostgreSQL.
 - No authentication or workspace multi-tenancy (uses simple demonstration session identity).
-- Spoken confirmation gates rely on turn ordering and basic text rejection matching when transcription arrives; UI **Confirm** / **Cancel** buttons remain the strongest explicit fallback.
+- Spoken confirmation gates combine multilingual intent matching (`Yes`, `Confirm`, `Haan`, `Haan, confirm hai`, `Kar do`, `Bana do`, `Theek hai, kar do`) with turn ordering; UI **Confirm** / **Cancel** buttons remain available on every pending proposal.
 
 ## Deliberately Excluded Features
 

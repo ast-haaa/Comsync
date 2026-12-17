@@ -66,8 +66,48 @@ This log records only **actual issues encountered** during implementation and te
 
 ### 7. Missing `.env` / `GEMINI_API_KEY` Prevents Live Voice Verification
 - **Phases:** Phases 2–5
-- **What broke:** Live Gemini Live API connection, model availability (`GEMINI_LIVE_MODEL`), and real spoken Hindi/Hinglish/English microphone round-trips could not be executed.
+- **What broke:** Live Gemini Live API connection, model availability (`GEMINI_LIVE_MODEL`), and real spoken Hindi/Hinglish/English microphone round-trips could not be executed before `.env` configuration.
 - **How discovered:** Checking `.env` presence and `GET /api/voice/status`.
-- **Root cause:** No Google AI Studio `GEMINI_API_KEY` configured in the workspace yet.
-- **What was changed:** Verified missing-key error handling (`missing_api_key`) cleanly prevents crashes and surfaces clear instructions in UI and logs.
-- **Status:** Open / Pending user credentials and live microphone test (if Gemini Live API encounters account/quota/model issues once keyed, the documented turn-based fallback will be activated).
+- **Root cause:** No Google AI Studio `GEMINI_API_KEY` configured during initial phases.
+- **What was changed:** Verified missing-key error handling (`missing_api_key`) cleanly prevents crashes; once `.env` was configured with `gemini-2.5-flash-native-audio-preview-12-2025`, ran live API verification probes (`verify_live_models` and multi-turn bidirectional sessions).
+- **Status:** Resolved for `.env` / API probe; real hardware microphone testing remains required in the browser.
+
+---
+
+### 8. Gemini Live Dropped Tool Parameter Schemas (`parameters_json_schema` vs Canonical `parameters`)
+- **Phase:** Post-Phase 7 Critical Bug Fix (Manual Testing Discovery)
+- **What broke:** During real spoken testing, `create_tasks` returned `invalid_arguments`, no `pending_actions` row or `proposal_created` event was generated, no Confirm/Cancel buttons appeared in the UI, and asking `"Yes"` / `"Haan, confirm hai"` looped repeatedly asking confirmation again.
+- **How discovered:** Inspecting `google.genai._live_converters._LiveConnectParameters_to_mldev` wire JSON serialization and running a live probe (`gemini-2.5-flash-native-audio-preview-12-2025`), where Gemini called `create_tasks` with hallucinated `{'new_tasks': [{'asset': ..., 'deadline': ...}]}` and `confirm_pending_action` with `{}`.
+- **Root cause:** Passing `parameters_json_schema={...}` to `types.FunctionDeclaration` serialized snake_case `"parameters_json_schema"` (or alias `parametersJsonSchema`) rather than canonical `"parameters"`, causing Gemini Live's `BidiGenerateContent` setup to receive empty parameter schemas for all tools.
+- **What was changed:** Rebuilt all 6 declarations in [backend/app/agent/tools.py](file:///e:/Majduri/Comsync/backend/app/agent/tools.py) with `types.Schema` passed via `parameters=...`, verified canonical `"parameters"` JSON wire output, and added safe minor alias normalization (`new_tasks` -> `tasks`, `asset` -> `asset_identifier`, `deadline` -> `due_at`).
+- **Status:** Resolved and verified by both wire-serialization regression test and live Gemini API probe.
+
+---
+
+### 9. High Voice Turn Latency (`thinking_budget` Default) & Model Skipping Proposal Staging
+- **Phase:** Post-Phase 7 Critical Bug Fix (Manual Testing Discovery)
+- **What broke:** Subsequent conversational turns slowed significantly (`first_evt=1.88–2.14s`, full turn completion `10.42–17.94s`, and up to `21.67s` when generating verbose markdown blocks). On some turns Gemini verbally asked `"Should I save...?"` without first calling `create_tasks`, leaving no pending proposal in SQLite and causing later confirmation attempts to fail or hallucinate IDs (`prop_ses_*`). One live probe run (`task-606`) also encountered an intermittent upstream Gemini preview error (`1011 Internal error occurred`).
+- **How discovered:** Timing multi-turn turns directly against `gemini-2.5-flash-native-audio-preview-12-2025` via `live_probe.py`.
+- **Root cause:** (a) Default model thinking was unconstrained on a latency-sensitive native-audio model, and `realtime_input_config.automatic_activity_detection` was unconfigured; (b) `system_prompt.txt` listed `"7. Summarize -> 8. Obtain confirmation -> 9. Execute"` without clarifying that `create_tasks`/`update_task`/`generate_handover` must run **before** asking confirmation; (c) `confirm_pending_action` checked `can_spoken_confirm` before verifying whether `proposal_id` existed.
+- **What was changed:** Configured `ThinkingConfig(thinking_budget=0)` and `AutomaticActivityDetection` (`silence_duration_ms=450`, `prefix_padding_ms=160`, high start/end sensitivity) in [backend/app/agent/voice.py](file:///e:/Majduri/Comsync/backend/app/agent/voice.py); updated [system_prompt.txt](file:///e:/Majduri/Comsync/backend/app/agent/system_prompt.txt) and `build_session_instruction` to require plain spoken sentences (no markdown) and mandatory proposal tool calls before asking; updated `confirm_pending_action` in [tools.py](file:///e:/Majduri/Comsync/backend/app/agent/tools.py) to return `no_pending_proposal` clearly when no proposal exists.
+- **Status:** Latency & proposal staging resolved (live probe `first_evt` reduced to `0.40–1.10s`, tool execution `0.40–2.96s`); intermittent upstream `1011` internal errors on the Google `-preview-12-2025` model remain a provider-side limitation surfaced cleanly via error classification.
+
+---
+
+### 10. Confirmation Loop, Turn-Sequence Reset on Reused Proposals, and Mid-Speech Injection Race
+- **Phase:** Post-Phase 7 Critical Bug Fix
+- **What broke:** Spoken English/Hindi/Hinglish confirmations (`"Yes"`, `"Haan"`, `"Haan, confirm hai"`, `"Haan, kar do"`) could trigger repeated prompts or concurrent execution if Gemini did not invoke `confirm_pending_action` immediately, reusing an identical proposal reset `proposal_turn_seq`, and injecting `send_client_content(..., turn_complete=True)` right when `input_transcription(finished=True)` fired risked colliding with an active Gemini speech response.
+- **How discovered:** Auditing [tools.py](file:///e:/Majduri/Comsync/backend/app/agent/tools.py), [voice.py](file:///e:/Majduri/Comsync/backend/app/agent/voice.py), and WebSocket integration tests.
+- **Root cause:** Lack of deterministic multilingual confirmation intent execution synced with `asyncio.Lock`; `ctx.record_proposal` unconditionally resetting `proposal_turn_seq`; and eager `send_client_content` emission on speech transcription turns. Also uncovered an edge-triggered `asyncio.Event` race in test helper `ScriptedToolLiveSession`.
+- **What was changed:** Added `match_confirmation_intent()` covering English/Hindi/Hinglish confirmation/cancellation/hedge phrases, fixed `record_proposal(..., is_new=...)`, added per-session `asyncio.Lock` around deterministic confirmation execution + `proposal_executing`/`proposal_resolved`/`proposal_failed` WebSocket events, deferred speech confirmation context notes until `turn_complete` unless already consumed by `confirm_pending_action`, and switched `ScriptedToolLiveSession` to `asyncio.Queue`.
+- **Status:** Resolved and covered by automated regression tests; live browser voice confirmation needs manual user verification.
+
+---
+
+### 11. Speaker-to-Mic Acoustic Feedback, Premature `Listening` Status, & Waveform Re-Renders
+- **Phase:** Post-Phase 7 Critical Bug Fix
+- **What broke:** When backend `turn_complete` fired while browser Web Audio chunks were still queued in `AudioContext`, the UI transitioned immediately from `Speaking` to `Listening`, allowing speaker playback to bleed back into the microphone and cause continuous self-responses; `setAudioLevel` also fired every animation/worklet frame.
+- **How discovered:** Code-path trace of [frontend/hooks/useVoiceSession.ts](file:///e:/Majduri/Comsync/frontend/hooks/useVoiceSession.ts) and [backend/app/agent/voice.py](file:///e:/Majduri/Comsync/backend/app/agent/voice.py).
+- **Root cause:** Unsynchronized backend `turn_complete` vs browser Web Audio buffer duration (`activeSourcesRef`), absence of an acoustic echo gate / post-playback cooldown during microphone capture, overwriting `awaiting_confirmation` with `listening` on `turn_complete`, and unthrottled meter state updates.
+- **What was changed:** Preserved `awaiting_confirmation` across `turn_complete` and `interrupted` when a pending proposal exists in [voice.py](file:///e:/Majduri/Comsync/backend/app/agent/voice.py); deferred post-playback status changes in [useVoiceSession.ts](file:///e:/Majduri/Comsync/frontend/hooks/useVoiceSession.ts) until `activeSourcesRef` drains; added a `380ms` post-playback acoustic cooldown and threshold gate (`micLevel >= 0.08` for 2 consecutive chunks required for barge-in during playback); throttled quantized waveform level updates (~55ms); and added `proposal_executing` / `proposal_failed` UI handling in [VoiceSessionConsole.tsx](file:///e:/Majduri/Comsync/frontend/components/voice/VoiceSessionConsole.tsx).
+- **Status:** Resolved in code (`tsc`, `eslint`, `next build` pass); real microphone/speaker acoustic behavior must be verified manually with browser audio hardware.

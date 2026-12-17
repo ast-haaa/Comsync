@@ -1,8 +1,9 @@
-"""Agent tool declarations and deterministic backend execution dispatcher."""
+"""Agent tool declarations, intent matching, and deterministic execution."""
 
 from dataclasses import dataclass, field
 import logging
-from typing import Any
+import re
+from typing import Any, Literal
 
 from google.genai import types
 
@@ -13,7 +14,7 @@ from app.models import (
     TaskPriority,
     TaskStatus,
 )
-from app.schemas import SessionResponse, TaskCreate, TaskUpdate
+from app.schemas import PendingActionResponse, SessionResponse, TaskCreate, TaskUpdate
 from app.services import (
     ConflictError,
     NotFoundError,
@@ -24,12 +25,191 @@ from app.services import (
     find_duplicate_tasks,
     get_latest_handover_with_live_tasks,
     get_latest_pending_action_for_session,
+    get_pending_action,
     list_tasks,
     parse_deadline_iso,
     resolve_task_candidates,
 )
 
 logger = logging.getLogger("shiftrelay.tools")
+
+CONFIRM_PHRASES: frozenset[str] = frozenset(
+    {
+        "yes",
+        "yes please",
+        "yeah",
+        "yep",
+        "confirm",
+        "confirmed",
+        "yes go ahead",
+        "ok go ahead",
+        "okay go ahead",
+        "go ahead",
+        "please go ahead",
+        "sure",
+        "create the tasks",
+        "create tasks",
+        "create them",
+        "save",
+        "save it",
+        "save them",
+        "do it",
+        "ok confirm",
+        "okay confirm",
+        "ok save",
+        "okay save",
+        "yes save",
+        "yes save it",
+        "yes save them",
+        "yes confirm",
+        "haan",
+        "han",
+        "ha",
+        "haanji",
+        "hanji",
+        "ji haan",
+        "ji han",
+        "haan ji",
+        "haan confirm hai",
+        "han confirm hai",
+        "confirm hai",
+        "haan kar do",
+        "haan kardo",
+        "han kar do",
+        "kar do",
+        "kardo",
+        "bana do",
+        "banado",
+        "haan bana do",
+        "save kar do",
+        "save kardo",
+        "haan save kar do",
+        "theek hai kar do",
+        "thik hai kar do",
+        "theek hai bana do",
+        "thik hai bana do",
+        "haan theek hai",
+        "haan thik hai",
+        "theek hai",
+        "thik hai",
+        "हां",
+        "जी हां",
+        "हां जी",
+        "हांजी",
+        "हां कन्फर्म है",
+        "कन्फर्म है",
+        "कर दो",
+        "बना दो",
+        "सेव कर दो",
+        "ठीक है कर दो",
+        "ठीक है बना दो",
+        "हां कर दो",
+        "हां बना दो",
+    }
+)
+
+CANCEL_PHRASES: frozenset[str] = frozenset(
+    {
+        "no",
+        "nope",
+        "cancel",
+        "cancel it",
+        "don't",
+        "dont",
+        "do not",
+        "nahi",
+        "nahin",
+        "mat",
+        "mat karo",
+        "cancel kar do",
+        "cancel kardo",
+        "ruko",
+        "नहीं",
+        "मत करो",
+        "कैंसल कर दो",
+    }
+)
+
+CONTRADICTION_OR_CONTENT_TOKENS: frozenset[str] = frozenset(
+    {
+        "but",
+        "actually",
+        "sorry",
+        "change",
+        "edit",
+        "update",
+        "instead",
+        "except",
+        "maybe",
+        "perhaps",
+        "wait",
+        "hold",
+        "unsure",
+        "shayad",
+        "system",
+        "lab",
+        "room",
+        "projector",
+        "baje",
+        "deadline",
+        "priority",
+        "lekin",
+        "par",
+        "badal",
+        "galat",
+    }
+)
+
+AMBIGUOUS_HEDGE_PHRASES: frozenset[str] = frozenset(
+    {
+        "maybe",
+        "perhaps",
+        "not sure",
+        "unsure",
+        "wait",
+        "hold on",
+        "let me check",
+        "shayad",
+        "pata nahi",
+        "sochne do",
+    }
+)
+
+
+def match_confirmation_intent(
+    utterance: str,
+) -> Literal["confirm", "cancel", "none"]:
+    """Classify short spoken confirmation or cancellation strictly for an active proposal."""
+    if not utterance or "?" in utterance:
+        return "none"
+
+    cleaned = re.sub(r"[.,!?;:\"'`।]+", " ", utterance.strip().lower())
+    normalized = re.sub(r"\s+", " ", cleaned).strip()
+    if not normalized:
+        return "none"
+
+    words = normalized.split()
+    if len(words) > 7:
+        return "none"
+
+    if any(token in words for token in CONTRADICTION_OR_CONTENT_TOKENS):
+        return "none"
+
+    if normalized in CANCEL_PHRASES:
+        return "cancel"
+
+    if normalized in CONFIRM_PHRASES:
+        return "confirm"
+
+    # Strip polite filler words ("ok", "okay", "please", "ji", "haan") and re-check exact match
+    stripped_words = [w for w in words if w not in {"ok", "okay", "please", "bhai", "relay"}]
+    stripped = " ".join(stripped_words)
+    if stripped in CANCEL_PHRASES:
+        return "cancel"
+    if stripped in CONFIRM_PHRASES:
+        return "confirm"
+
+    return "none"
 
 
 @dataclass
@@ -41,6 +221,11 @@ class SessionToolContext:
     user_turn_seq: int = 0
     proposal_turn_seq: dict[str, int] = field(default_factory=dict)
     last_user_text: str = ""
+    last_proposal_id: str | None = None
+    last_confirmed_proposal_id: str | None = None
+    last_confirmed_turn_seq: int | None = None
+    assistant_speaking: bool = False
+    pending_speech_confirm_notes: dict[str, str] = field(default_factory=dict)
 
     def mark_user_activity(self, text: str | None = None) -> None:
         """Record that a real user speech or text turn occurred."""
@@ -48,10 +233,18 @@ class SessionToolContext:
         if text is not None:
             self.last_user_text = text.strip().lower()
 
-    def record_proposal(self, proposal_id: str) -> None:
+    def record_proposal(self, proposal_id: str, *, is_new: bool = True) -> None:
         """Bind a newly created proposal to the turn in which it was proposed."""
-        self.proposal_turn_seq[proposal_id] = self.user_turn_seq
-        self.last_user_text = ""
+        if is_new or proposal_id not in self.proposal_turn_seq:
+            self.proposal_turn_seq[proposal_id] = self.user_turn_seq
+            self.last_proposal_id = proposal_id
+        if is_new:
+            self.last_user_text = ""
+
+    def record_confirmed(self, proposal_id: str) -> None:
+        """Track the latest confirmed proposal and turn for idempotent tool follow-ups."""
+        self.last_confirmed_proposal_id = proposal_id
+        self.last_confirmed_turn_seq = self.user_turn_seq
 
     def can_spoken_confirm(self, proposal_id: str) -> bool:
         """Verify that user input occurred strictly after the proposal was created."""
@@ -62,24 +255,11 @@ class SessionToolContext:
 
     def is_explicit_rejection(self) -> bool:
         """Detect clear negative confirmation utterances in the latest user text."""
-        text = self.last_user_text.strip(" .,!?")
-        if not text:
+        if not self.last_user_text:
             return False
-        rejection_phrases = {
-            "no",
-            "nahi",
-            "nahin",
-            "nope",
-            "cancel",
-            "mat karo",
-            "mat",
-            "don't",
-            "dont",
-            "stop",
-            "ruko",
-        }
-        if text in rejection_phrases:
+        if match_confirmation_intent(self.last_user_text) == "cancel":
             return True
+        text = self.last_user_text.strip(" .,!?")
         positive_tokens = ("yes", "haan", "han", "confirm", "save", "kar do", "theek")
         if (text.startswith("no ") or text.startswith("nahi ")) and not any(
             pos in text for pos in positive_tokens
@@ -87,101 +267,112 @@ class SessionToolContext:
             return True
         return False
 
+    def is_ambiguous_confirmation(self) -> bool:
+        """Detect tentative or hedging replies that require a concise clarification."""
+        if not self.last_user_text:
+            return False
+        cleaned = re.sub(r"[.,!?;:\"'`।]+", " ", self.last_user_text)
+        normalized = re.sub(r"\s+", " ", cleaned).strip()
+        if any(phrase in normalized for phrase in AMBIGUOUS_HEDGE_PHRASES):
+            return match_confirmation_intent(self.last_user_text) == "none"
+        return False
+
 
 def get_gemini_tool_declarations() -> list[types.Tool]:
-    """Return Gemini Live function declarations for ShiftRelay's operational tools."""
+    """Return Gemini Live function declarations using canonical types.Schema."""
+    task_item_schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "title": types.Schema(
+                type=types.Type.STRING,
+                description="Short clear title describing the issue or task.",
+            ),
+            "description": types.Schema(
+                type=types.Type.STRING,
+                description="Concise problem description based directly on what the user reported.",
+            ),
+            "location": types.Schema(
+                type=types.Type.STRING,
+                description="Affected lab, room, or area (e.g. Lab 2).",
+            ),
+            "asset_identifier": types.Schema(
+                type=types.Type.STRING,
+                description="Specific machine, projector, or equipment identifier (e.g. System 12).",
+            ),
+            "priority": types.Schema(
+                type=types.Type.STRING,
+                enum=["Low", "Medium", "High"],
+                description="Suggested priority inferred from reported impact and deadline.",
+            ),
+            "priority_reason": types.Schema(
+                type=types.Type.STRING,
+                description="Brief urgency rationale (e.g. 9 AM practical tomorrow).",
+            ),
+            "due_at": types.Schema(
+                type=types.Type.STRING,
+                description="Explicit ISO-8601 date and time deadline (e.g. 2026-12-18T09:00:00+05:30).",
+            ),
+            "reported_by": types.Schema(
+                type=types.Type.STRING,
+                description="Name of reporting employee if explicitly stated.",
+            ),
+        },
+        required=["title", "description", "location"],
+    )
+
     declarations = [
         types.FunctionDeclaration(
             name="create_tasks",
             description=(
-                "Validate and propose one or more new operational handover tasks for user "
-                "confirmation. Never invents missing details. Checks for duplicates first "
-                "and requires explicit confirmation before saving to SQLite."
+                "Validate and stage one or more proposed operational handover tasks as a pending "
+                "proposal (does NOT save to SQLite yet). Always call this FIRST before asking the "
+                "user to confirm creating the tasks so Confirm/Cancel buttons appear."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "tasks": {
-                        "type": "array",
-                        "minItems": 1,
-                        "description": "One or more validated operational tasks to propose.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "title": {
-                                    "type": "string",
-                                    "description": "Short clear title describing the issue or task.",
-                                },
-                                "description": {
-                                    "type": "string",
-                                    "description": "Detailed operational problem description and context.",
-                                },
-                                "location": {
-                                    "type": "string",
-                                    "description": "Affected lab, room, or area (e.g. Lab 2).",
-                                },
-                                "asset_identifier": {
-                                    "type": "string",
-                                    "description": "Specific machine, projector, or equipment identifier (e.g. System 12).",
-                                },
-                                "priority": {
-                                    "type": "string",
-                                    "enum": ["Low", "Medium", "High"],
-                                    "description": "Suggested priority based on operational impact and deadline.",
-                                },
-                                "priority_reason": {
-                                    "type": "string",
-                                    "description": "Brief rationale explaining the suggested priority.",
-                                },
-                                "due_at": {
-                                    "type": "string",
-                                    "description": "Explicit ISO-8601 date and time deadline (e.g. 2026-12-18T09:00:00+05:30).",
-                                },
-                                "reported_by": {
-                                    "type": "string",
-                                    "description": "Name of reporting employee if explicitly stated.",
-                                },
-                            },
-                            "required": ["title", "description", "location"],
-                        },
-                    }
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "tasks": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=task_item_schema,
+                        description="One or more validated operational tasks to propose.",
+                    )
                 },
-                "required": ["tasks"],
-            },
+                required=["tasks"],
+            ),
         ),
         types.FunctionDeclaration(
             name="list_tasks",
             description=(
-                "Retrieve actual operational tasks currently stored in SQLite. Always use this "
+                "Retrieve actual operational tasks currently stored in SQLite. Always call this "
                 "when asked about pending issues, completed work, or current operational status."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": "string",
-                        "enum": ["Open", "In Progress", "Resolved"],
-                        "description": "Optional status filter.",
-                    },
-                    "location": {
-                        "type": "string",
-                        "description": "Optional location filter (partial match).",
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": ["Low", "Medium", "High"],
-                        "description": "Optional priority filter.",
-                    },
-                    "asset_identifier": {
-                        "type": "string",
-                        "description": "Optional asset identifier filter.",
-                    },
-                    "search_query": {
-                        "type": "string",
-                        "description": "Optional keyword search across title, description, location, or asset.",
-                    },
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "status": types.Schema(
+                        type=types.Type.STRING,
+                        enum=["Open", "In Progress", "Resolved"],
+                        description="Optional status filter.",
+                    ),
+                    "location": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional location filter (partial match).",
+                    ),
+                    "priority": types.Schema(
+                        type=types.Type.STRING,
+                        enum=["Low", "Medium", "High"],
+                        description="Optional priority filter.",
+                    ),
+                    "asset_identifier": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional asset identifier filter.",
+                    ),
+                    "search_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional keyword search across title, description, location, or asset.",
+                    ),
                 },
-            },
+            ),
         ),
         types.FunctionDeclaration(
             name="update_task",
@@ -189,79 +380,80 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                 "Validate and propose updating an existing operational task (status, description, "
                 "priority, deadline, or resolution notes). Requires user confirmation before saving."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "task_id": {
-                        "type": "integer",
-                        "description": "Numeric ID of the existing task to update.",
-                    },
-                    "location": {
-                        "type": "string",
-                        "description": "Optional location hint if task_id is unknown.",
-                    },
-                    "asset_identifier": {
-                        "type": "string",
-                        "description": "Optional asset identifier hint if task_id is unknown.",
-                    },
-                    "title_query": {
-                        "type": "string",
-                        "description": "Optional keyword hint if task_id is unknown.",
-                    },
-                    "status": {
-                        "type": "string",
-                        "enum": ["Open", "In Progress", "Resolved"],
-                        "description": "Updated status.",
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Updated task description.",
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": ["Low", "Medium", "High"],
-                        "description": "Updated priority.",
-                    },
-                    "priority_reason": {
-                        "type": "string",
-                        "description": "Updated priority rationale.",
-                    },
-                    "due_at": {
-                        "type": "string",
-                        "description": "Updated explicit ISO-8601 date and time deadline.",
-                    },
-                    "resolution_notes": {
-                        "type": "string",
-                        "description": "Notes describing how the issue was fixed or checked.",
-                    },
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "task_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Numeric ID of the existing task to update.",
+                    ),
+                    "location": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional location hint if task_id is unknown.",
+                    ),
+                    "asset_identifier": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional asset identifier hint if task_id is unknown.",
+                    ),
+                    "title_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional keyword hint if task_id is unknown.",
+                    ),
+                    "status": types.Schema(
+                        type=types.Type.STRING,
+                        enum=["Open", "In Progress", "Resolved"],
+                        description="Updated status.",
+                    ),
+                    "description": types.Schema(
+                        type=types.Type.STRING,
+                        description="Updated task description.",
+                    ),
+                    "priority": types.Schema(
+                        type=types.Type.STRING,
+                        enum=["Low", "Medium", "High"],
+                        description="Updated priority.",
+                    ),
+                    "priority_reason": types.Schema(
+                        type=types.Type.STRING,
+                        description="Updated priority rationale.",
+                    ),
+                    "due_at": types.Schema(
+                        type=types.Type.STRING,
+                        description="Updated explicit ISO-8601 date and time deadline.",
+                    ),
+                    "resolution_notes": types.Schema(
+                        type=types.Type.STRING,
+                        description="Notes describing how the issue was fixed or checked.",
+                    ),
                 },
-            },
+            ),
         ),
         types.FunctionDeclaration(
             name="generate_handover",
             description=(
-                "Prepare a structured shift handover snapshot grounded in actual database tasks, "
-                "awaiting explicit user confirmation before persisting."
+                "Validate and stage a structured shift handover snapshot grounded in live SQLite "
+                "tasks as a pending proposal (does NOT persist yet). Call this BEFORE asking the "
+                "user to confirm saving the handover."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "Concise factual summary of the shift handover.",
-                    },
-                    "created_by": {
-                        "type": "string",
-                        "description": "Employee name if provided.",
-                    },
-                    "unresolved_questions": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Open operational questions or follow-ups for the next shift.",
-                    },
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "summary": types.Schema(
+                        type=types.Type.STRING,
+                        description="Concise factual summary of the shift handover.",
+                    ),
+                    "created_by": types.Schema(
+                        type=types.Type.STRING,
+                        description="Employee name if provided.",
+                    ),
+                    "unresolved_questions": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.STRING),
+                        description="Open operational questions or follow-ups for the next shift.",
+                    ),
                 },
-                "required": ["summary"],
-            },
+                required=["summary"],
+            ),
         ),
         types.FunctionDeclaration(
             name="get_last_handover",
@@ -269,32 +461,33 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                 "Retrieve the most recent saved shift handover snapshot along with live current "
                 "task states so resolved updates since the handover are reported accurately."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {},
-            },
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={},
+            ),
         ),
         types.FunctionDeclaration(
             name="confirm_pending_action",
             description=(
-                "Commit or cancel the current session's pending proposal ONLY after the user "
-                "has explicitly spoken or confirmed in a subsequent turn."
+                "Commit or cancel an existing pending proposal AFTER create_tasks, update_task, "
+                "or generate_handover has already been called AND the user explicitly "
+                "confirmed or cancelled in a subsequent turn."
             ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "proposal_id": {
-                        "type": "string",
-                        "description": "Proposal ID returned by create_tasks, update_task, or generate_handover.",
-                    },
-                    "decision": {
-                        "type": "string",
-                        "enum": ["confirm", "cancel"],
-                        "description": "Whether the user explicitly confirmed or cancelled the proposal.",
-                    },
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "proposal_id": types.Schema(
+                        type=types.Type.STRING,
+                        description="Proposal ID returned by create_tasks, update_task, or generate_handover.",
+                    ),
+                    "decision": types.Schema(
+                        type=types.Type.STRING,
+                        enum=["confirm", "cancel"],
+                        description="Whether the user explicitly confirmed or cancelled the proposal.",
+                    ),
                 },
-                "required": ["decision"],
-            },
+                required=["decision"],
+            ),
         ),
     ]
     return [types.Tool(function_declarations=declarations)]
@@ -314,24 +507,69 @@ def _parse_optional_enum(raw: Any, enum_cls: Any, field_name: str) -> Any:
         ) from exc
 
 
-def _supersede_stale_pending_if_user_corrected(
+def _normalize_create_task_item(raw_item: dict[str, Any]) -> dict[str, Any]:
+    """Normalize minor alias keys without inventing missing domain data."""
+    normalized = dict(raw_item)
+    if "asset_identifier" not in normalized and "asset" in normalized:
+        normalized["asset_identifier"] = normalized["asset"]
+    if "due_at" not in normalized and "deadline" in normalized:
+        normalized["due_at"] = normalized["deadline"]
+    if not str(normalized.get("title") or "").strip() and str(
+        normalized.get("description") or ""
+    ).strip():
+        desc = str(normalized["description"]).strip()
+        asset = str(normalized.get("asset_identifier") or "").strip()
+        normalized["title"] = f"{asset}: {desc}"[:120] if asset else desc[:120]
+    return normalized
+
+
+def _check_existing_pending(
     ctx: SessionToolContext,
-) -> dict[str, Any] | None:
-    """Allow a new proposal after a user turn supersedes an unconfirmed stale proposal."""
+    action_type: ProposalActionType,
+    candidate_payload: dict[str, Any],
+) -> tuple[PendingActionResponse | None, dict[str, Any] | None]:
+    """Reuse identical unchanged proposal or supersede stale one after a user turn."""
     db_path = ctx.settings.sqlite_path
     existing = get_latest_pending_action_for_session(db_path, ctx.session.id)
     if existing is None:
-        return None
+        return (None, None)
+
+    if (
+        existing.action_type == action_type
+        and existing.validated_payload == candidate_payload
+    ):
+        return (existing, None)
+
     if not ctx.can_spoken_confirm(existing.proposal_id):
-        return {
-            "error": "pending_proposal_awaiting_user",
-            "proposal_id": existing.proposal_id,
-            "message": (
-                "A proposal is already awaiting user confirmation in this turn. "
-                "Present it to the user and wait for confirmation or cancellation."
-            ),
-        }
+        return (
+            None,
+            {
+                "error": "pending_proposal_awaiting_user",
+                "proposal_id": existing.proposal_id,
+                "message": (
+                    "A proposal is already awaiting user confirmation in this turn. "
+                    "Present it to the user and wait for confirmation or cancellation."
+                ),
+            },
+        )
     cancel_pending_action(db_path, existing.proposal_id, session_id=ctx.session.id)
+    return (None, None)
+
+
+def _find_recent_confirmed_proposal(
+    ctx: SessionToolContext,
+    proposal_id: str,
+) -> PendingActionResponse | None:
+    """Lookup an already-confirmed proposal so repeated spoken confirms stay idempotent."""
+    if not proposal_id:
+        return None
+    record = get_pending_action(ctx.settings.sqlite_path, proposal_id)
+    if (
+        record is not None
+        and record.session_id == ctx.session.id
+        and record.confirmation_status == ProposalStatus.CONFIRMED
+    ):
+        return record
     return None
 
 
@@ -343,6 +581,7 @@ def dispatch_tool_call(
     """Execute a tool call deterministically and return (tool_response, ws_events)."""
     db_path = ctx.settings.sqlite_path
     events: list[dict[str, Any]] = []
+    active_proposal_id: str | None = None
 
     try:
         if name == "list_tasks":
@@ -381,11 +620,9 @@ def dispatch_tool_call(
             )
 
         if name == "create_tasks":
-            blocked = _supersede_stale_pending_if_user_corrected(ctx)
-            if blocked is not None:
-                return ({"error": blocked}, events)
-
             raw_items = args.get("tasks")
+            if raw_items is None and isinstance(args.get("new_tasks"), list):
+                raw_items = args.get("new_tasks")
             if not isinstance(raw_items, list) or len(raw_items) == 0:
                 return (
                     {
@@ -401,9 +638,10 @@ def dispatch_tool_call(
             seen_keys: set[tuple[str, str]] = set()
             duplicates_found: list[dict[str, Any]] = []
 
-            for idx, item in enumerate(raw_items):
-                if not isinstance(item, dict):
+            for idx, raw_item in enumerate(raw_items):
+                if not isinstance(raw_item, dict):
                     raise ValidationDomainError(f"Task item #{idx + 1} must be an object.")
+                item = _normalize_create_task_item(raw_item)
                 due_dt = parse_deadline_iso(item.get("due_at"), ctx.settings.app_timezone)
                 priority_val = (
                     _parse_optional_enum(item.get("priority"), TaskPriority, "priority")
@@ -465,15 +703,25 @@ def dispatch_tool_call(
             payload_dict = {
                 "tasks": [item.model_dump(mode="json") for item in validated_items]
             }
-            proposal = create_pending_action(
+            reused, blocked = _check_existing_pending(
+                ctx, ProposalActionType.CREATE_TASKS, payload_dict
+            )
+            if blocked is not None:
+                return ({"error": blocked}, events)
+
+            is_new = reused is None
+            proposal = reused or create_pending_action(
                 db_path,
                 session_id=ctx.session.id,
                 action_type=ProposalActionType.CREATE_TASKS,
                 validated_payload=payload_dict,
             )
-            ctx.record_proposal(proposal.proposal_id)
+            ctx.record_proposal(proposal.proposal_id, is_new=is_new)
 
-            events.append({"type": "proposal_created", "proposal": proposal.model_dump(mode="json")})
+            if is_new:
+                events.append(
+                    {"type": "proposal_created", "proposal": proposal.model_dump(mode="json")}
+                )
             events.append({"type": "status", "state": "awaiting_confirmation"})
 
             return (
@@ -482,9 +730,12 @@ def dispatch_tool_call(
                         "status": "awaiting_confirmation",
                         "proposal_id": proposal.proposal_id,
                         "proposed_tasks": payload_dict["tasks"],
+                        "already_proposed": not is_new,
                         "message": (
-                            "Proposal created and shown to the user. Summarize the tasks and "
-                            "ask for explicit confirmation before claiming they are saved."
+                            "Proposal created and displayed to the user with Confirm/Cancel controls. "
+                            "Ask once for explicit confirmation before claiming the tasks are saved."
+                            if is_new
+                            else "This exact proposal is already pending and displayed to the user; do not re-ask repeatedly."
                         ),
                     }
                 },
@@ -492,10 +743,6 @@ def dispatch_tool_call(
             )
 
         if name == "update_task":
-            blocked = _supersede_stale_pending_if_user_corrected(ctx)
-            if blocked is not None:
-                return ({"error": blocked}, events)
-
             raw_task_id = args.get("task_id")
             parsed_task_id: int | None = None
             if raw_task_id is not None:
@@ -508,7 +755,7 @@ def dispatch_tool_call(
                 db_path,
                 task_id=parsed_task_id,
                 location=args.get("location"),
-                asset_identifier=args.get("asset_identifier"),
+                asset_identifier=args.get("asset_identifier") or args.get("asset"),
                 title_query=args.get("title_query"),
             )
 
@@ -551,9 +798,10 @@ def dispatch_tool_call(
 
             status_val = _parse_optional_enum(args.get("status"), TaskStatus, "status")
             priority_val = _parse_optional_enum(args.get("priority"), TaskPriority, "priority")
+            raw_due = args.get("due_at") if "due_at" in args else args.get("deadline")
             due_dt = (
-                parse_deadline_iso(args.get("due_at"), ctx.settings.app_timezone)
-                if "due_at" in args and args.get("due_at") is not None
+                parse_deadline_iso(raw_due, ctx.settings.app_timezone)
+                if raw_due is not None
                 else None
             )
 
@@ -601,15 +849,25 @@ def dispatch_tool_call(
                 "current_status": target.status.value,
                 "updates": validated_update.model_dump(mode="json", exclude_unset=True),
             }
-            proposal = create_pending_action(
+            reused, blocked = _check_existing_pending(
+                ctx, ProposalActionType.UPDATE_TASK, payload_dict
+            )
+            if blocked is not None:
+                return ({"error": blocked}, events)
+
+            is_new = reused is None
+            proposal = reused or create_pending_action(
                 db_path,
                 session_id=ctx.session.id,
                 action_type=ProposalActionType.UPDATE_TASK,
                 validated_payload=payload_dict,
             )
-            ctx.record_proposal(proposal.proposal_id)
+            ctx.record_proposal(proposal.proposal_id, is_new=is_new)
 
-            events.append({"type": "proposal_created", "proposal": proposal.model_dump(mode="json")})
+            if is_new:
+                events.append(
+                    {"type": "proposal_created", "proposal": proposal.model_dump(mode="json")}
+                )
             events.append({"type": "status", "state": "awaiting_confirmation"})
 
             return (
@@ -620,9 +878,12 @@ def dispatch_tool_call(
                         "task_id": target.id,
                         "current_task": target.model_dump(mode="json"),
                         "proposed_updates": payload_dict["updates"],
+                        "already_proposed": not is_new,
                         "message": (
                             f"Update proposal prepared for task #{target.id}. Summarize the "
-                            "change and obtain user confirmation before claiming it is updated."
+                            "change once and obtain user confirmation before claiming it is updated."
+                            if is_new
+                            else f"Update proposal for task #{target.id} is already pending; do not re-ask repeatedly."
                         ),
                     }
                 },
@@ -630,10 +891,6 @@ def dispatch_tool_call(
             )
 
         if name == "generate_handover":
-            blocked = _supersede_stale_pending_if_user_corrected(ctx)
-            if blocked is not None:
-                return ({"error": blocked}, events)
-
             summary = str(args.get("summary") or "").strip()
             if len(summary) < 2:
                 raise ValidationDomainError("Handover summary cannot be blank.")
@@ -657,15 +914,25 @@ def dispatch_tool_call(
                     "completed": completed_count,
                 },
             }
-            proposal = create_pending_action(
+            reused, blocked = _check_existing_pending(
+                ctx, ProposalActionType.GENERATE_HANDOVER, payload_dict
+            )
+            if blocked is not None:
+                return ({"error": blocked}, events)
+
+            is_new = reused is None
+            proposal = reused or create_pending_action(
                 db_path,
                 session_id=ctx.session.id,
                 action_type=ProposalActionType.GENERATE_HANDOVER,
                 validated_payload=payload_dict,
             )
-            ctx.record_proposal(proposal.proposal_id)
+            ctx.record_proposal(proposal.proposal_id, is_new=is_new)
 
-            events.append({"type": "proposal_created", "proposal": proposal.model_dump(mode="json")})
+            if is_new:
+                events.append(
+                    {"type": "proposal_created", "proposal": proposal.model_dump(mode="json")}
+                )
             events.append({"type": "status", "state": "awaiting_confirmation"})
 
             return (
@@ -674,9 +941,12 @@ def dispatch_tool_call(
                         "status": "awaiting_confirmation",
                         "proposal_id": proposal.proposal_id,
                         "task_counts": payload_dict["task_counts"],
+                        "already_proposed": not is_new,
                         "message": (
-                            "Handover snapshot prepared. Ask the user to confirm saving the "
+                            "Handover snapshot prepared. Ask the user once to confirm saving the "
                             "handover record."
+                            if is_new
+                            else "Handover proposal is already pending; do not re-ask repeatedly."
                         ),
                     }
                 },
@@ -688,22 +958,107 @@ def dispatch_tool_call(
             if decision not in {"confirm", "cancel"}:
                 raise ValidationDomainError("decision must be 'confirm' or 'cancel'.")
 
-            proposal_id = str(args.get("proposal_id") or "").strip()
-            if not proposal_id:
-                latest_pending = get_latest_pending_action_for_session(
-                    db_path, ctx.session.id
-                )
-                if latest_pending is None:
+            requested_id = str(args.get("proposal_id") or "").strip()
+            if requested_id:
+                already_done = _find_recent_confirmed_proposal(ctx, requested_id)
+                if already_done is not None:
+                    ctx.pending_speech_confirm_notes.pop(already_done.proposal_id, None)
+                    if decision == "confirm":
+                        return (
+                            {
+                                "output": {
+                                    "proposal_id": already_done.proposal_id,
+                                    "session_id": already_done.session_id,
+                                    "action_type": already_done.action_type.value,
+                                    "confirmation_status": ProposalStatus.CONFIRMED.value,
+                                    "already_processed": True,
+                                    "result": already_done.result_payload,
+                                    "message": "Already confirmed and committed; communicate the created IDs without asking again.",
+                                }
+                            },
+                            events,
+                        )
                     return (
                         {
                             "error": {
-                                "code": "no_pending_proposal",
-                                "message": "There is no pending proposal in this session.",
+                                "code": "already_confirmed",
+                                "message": "This proposal was already confirmed and committed; it cannot be cancelled.",
                             }
                         },
                         events,
                     )
-                proposal_id = latest_pending.proposal_id
+
+            target = get_pending_action(db_path, requested_id) if requested_id else None
+            if target is not None and target.session_id != ctx.session.id:
+                target = None
+
+            if target is not None and target.confirmation_status == ProposalStatus.FAILED:
+                return (
+                    {
+                        "error": {
+                            "code": "proposal_failed",
+                            "message": "This proposal previously failed. Prepare a fresh proposal to retry.",
+                        }
+                    },
+                    events,
+                )
+
+            if target is None or target.confirmation_status == ProposalStatus.CANCELLED:
+                latest_pending = get_latest_pending_action_for_session(db_path, ctx.session.id)
+                if latest_pending is not None:
+                    target = latest_pending
+                else:
+                    if (
+                        decision == "confirm"
+                        and ctx.last_confirmed_proposal_id
+                        and ctx.last_confirmed_turn_seq == ctx.user_turn_seq
+                    ):
+                        recent = _find_recent_confirmed_proposal(
+                            ctx, ctx.last_confirmed_proposal_id
+                        )
+                        if recent is not None:
+                            ctx.pending_speech_confirm_notes.pop(recent.proposal_id, None)
+                            return (
+                                {
+                                    "output": {
+                                        "proposal_id": recent.proposal_id,
+                                        "session_id": recent.session_id,
+                                        "action_type": recent.action_type.value,
+                                        "confirmation_status": ProposalStatus.CONFIRMED.value,
+                                        "already_processed": True,
+                                        "result": recent.result_payload,
+                                        "message": "Already confirmed and committed; report the exact IDs without asking again.",
+                                    }
+                                },
+                                events,
+                            )
+                    if target is not None and target.confirmation_status == ProposalStatus.CANCELLED:
+                        return (
+                            {
+                                "error": {
+                                    "code": "proposal_already_cancelled",
+                                    "message": "This proposal was already cancelled.",
+                                }
+                            },
+                            events,
+                        )
+                    return (
+                        {
+                            "error": {
+                                "code": "no_pending_proposal",
+                                "message": (
+                                    "No pending proposal exists in this session yet. You must call "
+                                    "create_tasks, update_task, or generate_handover first to stage "
+                                    "a proposal before asking for or calling confirmation."
+                                ),
+                            }
+                        },
+                        events,
+                    )
+
+            proposal_id = target.proposal_id
+            active_proposal_id = proposal_id
+            ctx.pending_speech_confirm_notes.pop(proposal_id, None)
 
             if not ctx.can_spoken_confirm(proposal_id):
                 return (
@@ -737,13 +1092,29 @@ def dispatch_tool_call(
                         },
                         events,
                     )
+                if ctx.is_ambiguous_confirmation():
+                    return (
+                        {
+                            "error": {
+                                "code": "ambiguous_confirmation",
+                                "message": (
+                                    "The user's confirmation sounded uncertain or hesitant. "
+                                    "Ask one concise clarification before committing."
+                                ),
+                            }
+                        },
+                        events,
+                    )
                 outcome = confirm_pending_action(
                     db_path, proposal_id, session_id=ctx.session.id
                 )
+                ctx.record_confirmed(proposal_id)
 
             events.append({"type": "proposal_resolved", "decision": outcome.model_dump(mode="json")})
             if outcome.confirmation_status == ProposalStatus.CONFIRMED:
                 events.append({"type": "status", "state": "action_completed"})
+            else:
+                events.append({"type": "status", "state": "listening"})
 
             return ({"output": outcome.model_dump(mode="json")}, events)
 
@@ -763,8 +1134,16 @@ def dispatch_tool_call(
         return ({"error": {"code": "not_found", "message": str(exc)}}, events)
     except ConflictError as exc:
         return ({"error": {"code": "conflict", "message": str(exc)}}, events)
-    except Exception as exc:
+    except Exception:
         logger.exception("Tool execution failure in '%s'", name)
+        if active_proposal_id:
+            events.append(
+                {
+                    "type": "proposal_failed",
+                    "proposal_id": active_proposal_id,
+                    "message": "Database operation failed while committing proposal.",
+                }
+            )
         return (
             {
                 "error": {

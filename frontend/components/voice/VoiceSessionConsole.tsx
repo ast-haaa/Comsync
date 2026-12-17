@@ -666,7 +666,13 @@ export function VoiceSessionConsole() {
                       ) : null}
 
                       {proposal.decision_message ? (
-                        <p className="text-xs text-[#D0D0D0]">
+                        <p
+                          className={`rounded-md border px-2.5 py-1.5 text-xs ${
+                            proposal.confirmation_status === "failed"
+                              ? "border-[#3D3D3D] bg-[#141414] text-[#FFFFFF]"
+                              : "border-transparent bg-transparent px-0 py-0 text-[#D0D0D0]"
+                          }`}
+                        >
                           {proposal.decision_message}
                         </p>
                       ) : null}
@@ -679,8 +685,12 @@ export function VoiceSessionConsole() {
                             onClick={() => void confirmProposal(proposal.proposal_id)}
                             className="inline-flex items-center gap-1.5 rounded-md bg-[#FFFFFF] px-3 py-1.5 text-xs font-semibold text-[#080808] transition-colors hover:bg-[#EAEAEA] disabled:opacity-50"
                           >
-                            <Check className="h-3.5 w-3.5" />
-                            <span>Confirm</span>
+                            {proposal.executing ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            <span>{proposal.executing ? "Confirming..." : "Confirm"}</span>
                           </button>
                           <button
                             type="button"

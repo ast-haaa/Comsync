@@ -229,6 +229,38 @@ export function useVoiceSession(onOperationalChange?: () => void) {
     isMutedRef.current = false;
   }, [stopPlaybackQueue]);
 
+  const playbackCooldownUntilRef = useRef<number>(0);
+  const pendingPostPlaybackStateRef = useRef<VoiceState | null>(null);
+  const hasPendingProposalRef = useRef<boolean>(false);
+  const bargeInChunksRef = useRef<number>(0);
+  const lastLevelUpdateRef = useRef<number>(0);
+  const lastLevelValueRef = useRef<number>(0);
+
+  const publishAudioLevel = useCallback((rawLevel: number, force = false) => {
+    const clamped = Math.min(1, Math.max(0, rawLevel));
+    const quantized = clamped < 0.015 ? 0 : clamped;
+    const now = performance.now();
+    const prev = lastLevelValueRef.current;
+
+    if (quantized === 0) {
+      if (prev !== 0) {
+        lastLevelValueRef.current = 0;
+        lastLevelUpdateRef.current = now;
+        setAudioLevel(0);
+      }
+      return;
+    }
+
+    if (
+      force ||
+      (now - lastLevelUpdateRef.current >= 55 && Math.abs(quantized - prev) > 0.025)
+    ) {
+      lastLevelValueRef.current = quantized;
+      lastLevelUpdateRef.current = now;
+      setAudioLevel(quantized);
+    }
+  }, []);
+
   const schedulePlaybackChunk = useCallback((pcmArrayBuffer: ArrayBuffer) => {
     const playbackCtx = playbackCtxRef.current;
     const analyser = analyserRef.current;
@@ -257,15 +289,31 @@ export function useVoiceSession(onOperationalChange?: () => void) {
     const startTime = Math.max(playbackCtx.currentTime + 0.02, nextPlayTimeRef.current);
     nextPlayTimeRef.current = startTime + audioBuffer.duration;
 
+    if (voiceStateRef.current !== "speaking") {
+      voiceStateRef.current = "speaking";
+      setVoiceState("speaking");
+    }
+
     activeSourcesRef.current.add(source);
     source.onended = () => {
       activeSourcesRef.current.delete(source);
-      if (activeSourcesRef.current.size === 0 && voiceStateRef.current !== "speaking") {
-        setAudioLevel(0);
+      if (activeSourcesRef.current.size === 0) {
+        playbackCooldownUntilRef.current = Date.now() + 380;
+        publishAudioLevel(0, true);
+        const queuedState = pendingPostPlaybackStateRef.current;
+        if (queuedState) {
+          pendingPostPlaybackStateRef.current = null;
+          const resolvedNext: VoiceState =
+            queuedState === "listening" && hasPendingProposalRef.current
+              ? "awaiting_confirmation"
+              : queuedState;
+          voiceStateRef.current = resolvedNext;
+          setVoiceState(resolvedNext);
+        }
       }
     };
     source.start(startTime);
-  }, []);
+  }, [publishAudioLevel]);
 
   const startPlaybackMeter = useCallback(() => {
     if (rafRef.current !== null) {
@@ -283,19 +331,19 @@ export function useVoiceSession(onOperationalChange?: () => void) {
           sum += normalized * normalized;
         }
         const rms = Math.sqrt(sum / dataArray.length);
-        setAudioLevel(Math.min(1, rms * 3.2));
+        publishAudioLevel(rms * 3.2);
       } else if (
         isMutedRef.current ||
         voiceStateRef.current === "ready" ||
         voiceStateRef.current === "disconnected"
       ) {
-        setAudioLevel(0);
+        publishAudioLevel(0, true);
       }
       rafRef.current = window.requestAnimationFrame(tick);
     };
 
     rafRef.current = window.requestAnimationFrame(tick);
-  }, []);
+  }, [publishAudioLevel]);
 
   const startSession = useCallback(
     async (
@@ -309,6 +357,12 @@ export function useVoiceSession(onOperationalChange?: () => void) {
 
       startingRef.current = true;
       intentionalCloseRef.current = false;
+      playbackCooldownUntilRef.current = 0;
+      pendingPostPlaybackStateRef.current = null;
+      hasPendingProposalRef.current = false;
+      bargeInChunksRef.current = 0;
+      lastLevelUpdateRef.current = 0;
+      lastLevelValueRef.current = 0;
       setErrorMessage(null);
       setWarningMessage(null);
       setTranscript([]);
@@ -385,16 +439,35 @@ export function useVoiceSession(onOperationalChange?: () => void) {
             if (event.data?.type !== "audio") {
               return;
             }
+            if (isMutedRef.current) {
+              bargeInChunksRef.current = 0;
+              return;
+            }
+
+            const micLevel = Number(event.data.level || 0);
+            const playbackActive =
+              activeSourcesRef.current.size > 0 ||
+              Date.now() < playbackCooldownUntilRef.current;
+
+            if (playbackActive) {
+              if (micLevel >= 0.08) {
+                bargeInChunksRef.current += 1;
+              } else {
+                bargeInChunksRef.current = 0;
+              }
+              if (bargeInChunksRef.current < 2) {
+                return;
+              }
+            } else {
+              bargeInChunksRef.current = 0;
+            }
+
             const socket = wsRef.current;
-            if (
-              socket &&
-              socket.readyState === WebSocket.OPEN &&
-              !isMutedRef.current
-            ) {
+            if (socket && socket.readyState === WebSocket.OPEN) {
               socket.send(event.data.pcmBuffer);
             }
-            if (!isMutedRef.current && activeSourcesRef.current.size === 0) {
-              setAudioLevel(Math.min(1, Number(event.data.level || 0) * 4.5));
+            if (!playbackActive) {
+              publishAudioLevel(micLevel * 4.5);
             }
           };
 
@@ -447,18 +520,35 @@ export function useVoiceSession(onOperationalChange?: () => void) {
               is_final?: boolean;
               message?: string;
               model?: string;
+              proposal_id?: string;
               proposal?: PendingProposal;
               decision?: ProposalDecision;
             };
 
             if (payload.type === "status" && payload.state) {
-              voiceStateRef.current = payload.state;
-              setVoiceState(payload.state);
               if (payload.model) {
                 setActiveModel(payload.model);
               }
               if (payload.state === "speaking") {
+                pendingPostPlaybackStateRef.current = null;
+                voiceStateRef.current = "speaking";
+                setVoiceState("speaking");
                 setTranscript((prev) => finalizeSpeakerTranscript(prev, "user"));
+              } else if (
+                activeSourcesRef.current.size > 0 &&
+                (payload.state === "listening" ||
+                  payload.state === "awaiting_confirmation" ||
+                  payload.state === "action_completed")
+              ) {
+                pendingPostPlaybackStateRef.current = payload.state;
+              } else {
+                pendingPostPlaybackStateRef.current = null;
+                const resolvedState: VoiceState =
+                  payload.state === "listening" && hasPendingProposalRef.current
+                    ? "awaiting_confirmation"
+                    : payload.state;
+                voiceStateRef.current = resolvedState;
+                setVoiceState(resolvedState);
               }
             } else if (payload.type === "transcript" && payload.speaker && payload.text) {
               const speaker = payload.speaker;
@@ -467,23 +557,62 @@ export function useVoiceSession(onOperationalChange?: () => void) {
               setTranscript((prev) => mergeTranscriptEntries(prev, speaker, text, isFinal));
             } else if (payload.type === "proposal_created" && payload.proposal) {
               const incoming = payload.proposal;
+              hasPendingProposalRef.current = incoming.confirmation_status === "pending";
               setProposals((prev) => [
                 incoming,
                 ...prev.filter((p) => p.proposal_id !== incoming.proposal_id),
               ]);
+            } else if (payload.type === "proposal_executing" && payload.proposal_id) {
+              const targetId = payload.proposal_id;
+              setProposals((prev) =>
+                prev.map((p) =>
+                  p.proposal_id === targetId ? { ...p, executing: true } : p
+                )
+              );
             } else if (payload.type === "proposal_resolved" && payload.decision) {
               const decision = payload.decision;
-              setProposals((prev) => applyProposalDecision(prev, decision));
+              setProposals((prev) => {
+                const next = applyProposalDecision(prev, decision);
+                hasPendingProposalRef.current = next.some(
+                  (p) => p.confirmation_status === "pending"
+                );
+                return next;
+              });
               if (decision.confirmation_status === "confirmed") {
                 onChangeRef.current?.();
               }
+            } else if (payload.type === "proposal_failed" && payload.proposal_id) {
+              const targetId = payload.proposal_id;
+              const failMsg = payload.message || "Failed to execute proposal.";
+              setProposals((prev) => {
+                const next = prev.map((p) =>
+                  p.proposal_id === targetId
+                    ? {
+                        ...p,
+                        executing: false,
+                        confirmation_status: "failed" as const,
+                        decision_message: failMsg,
+                      }
+                    : p
+                );
+                hasPendingProposalRef.current = next.some(
+                  (p) => p.confirmation_status === "pending"
+                );
+                return next;
+              });
+              setErrorMessage(failMsg);
             } else if (payload.type === "turn_complete") {
               setTranscript((prev) => finalizeSpeakerTranscript(prev, "assistant"));
             } else if (payload.type === "interrupted") {
+              pendingPostPlaybackStateRef.current = null;
+              playbackCooldownUntilRef.current = 0;
               stopPlaybackQueue();
               setTranscript((prev) => finalizeSpeakerTranscript(prev, "assistant"));
-              voiceStateRef.current = "listening";
-              setVoiceState("listening");
+              const nextState: VoiceState = hasPendingProposalRef.current
+                ? "awaiting_confirmation"
+                : "listening";
+              voiceStateRef.current = nextState;
+              setVoiceState(nextState);
             } else if (payload.type === "warning" && payload.message) {
               setWarningMessage(payload.message);
             } else if (payload.type === "error" && payload.message) {
@@ -530,7 +659,13 @@ export function useVoiceSession(onOperationalChange?: () => void) {
         startingRef.current = false;
       }
     },
-    [cleanupResources, schedulePlaybackChunk, startPlaybackMeter, stopPlaybackQueue]
+    [
+      cleanupResources,
+      publishAudioLevel,
+      schedulePlaybackChunk,
+      startPlaybackMeter,
+      stopPlaybackQueue,
+    ]
   );
 
   const toggleMute = useCallback(() => {
