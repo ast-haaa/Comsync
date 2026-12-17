@@ -28,4 +28,38 @@ body {
   background-color: var(--bg-main);
   color: var(--text-primary);
   font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  overflow-x: hidden;
+}
+
+option {
+  background-color: #0d0d0d;
+  color: #f5f5f5;
+}
+
+::selection {
+  background-color: #f5f5f5;
+  color: #080808;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #242424 #080808;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #080808;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #242424;
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #3a3a3a;
 }
