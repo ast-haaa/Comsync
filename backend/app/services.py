@@ -470,6 +470,14 @@ def resolve_task_candidates(
         task = get_task(db_path, task_id)
         return (task, [task] if task else [])
 
+    has_hint = any(
+        bool(val and val.strip()) for val in (location, asset_identifier, title_query)
+    )
+    if not has_hint:
+        raise ValidationDomainError(
+            "Provide task_id or at least one identifier (location, asset_identifier, or title_query)."
+        )
+
     matches = list_tasks(
         db_path,
         location=location,
@@ -478,6 +486,16 @@ def resolve_task_candidates(
     )
     active_matches = [m for m in matches if m.status != TaskStatus.RESOLVED]
     candidates = active_matches if active_matches else matches
+
+    if asset_identifier and asset_identifier.strip():
+        target_asset = _normalize_key(asset_identifier)
+        exact_asset_matches = [
+            c for c in candidates if _normalize_key(c.asset_identifier) == target_asset
+        ]
+        if len(exact_asset_matches) == 1:
+            return (exact_asset_matches[0], exact_asset_matches)
+        if len(exact_asset_matches) > 1:
+            return (None, exact_asset_matches)
 
     if len(candidates) == 1:
         return (candidates[0], candidates)

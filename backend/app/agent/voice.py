@@ -351,7 +351,7 @@ async def _forward_client_messages(
                 text = str(event.get("text") or "").strip()
                 if not text:
                     continue
-                tool_ctx.mark_user_activity()
+                tool_ctx.mark_user_activity(text)
                 await _send_json(
                     websocket,
                     {
@@ -435,8 +435,10 @@ async def _forward_provider_messages(
                 interim = getattr(server_content, "interim_input_transcription", None)
                 if interim and getattr(interim, "text", None):
                     if not tx_turn_marked:
-                        tool_ctx.mark_user_activity()
+                        tool_ctx.mark_user_activity(interim.text)
                         tx_turn_marked = True
+                    else:
+                        tool_ctx.last_user_text = interim.text.strip().lower()
                     await _send_json(
                         websocket,
                         {
@@ -450,8 +452,10 @@ async def _forward_provider_messages(
                 input_tx = getattr(server_content, "input_transcription", None)
                 if input_tx and getattr(input_tx, "text", None):
                     if not tx_turn_marked:
-                        tool_ctx.mark_user_activity()
+                        tool_ctx.mark_user_activity(input_tx.text)
                         tx_turn_marked = True
+                    else:
+                        tool_ctx.last_user_text = input_tx.text.strip().lower()
                     finished = bool(getattr(input_tx, "finished", False))
                     if finished:
                         tx_turn_marked = False

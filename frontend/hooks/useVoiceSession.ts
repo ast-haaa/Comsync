@@ -136,10 +136,12 @@ export function useVoiceSession(onOperationalChange?: () => void) {
   const timerRef = useRef<number | null>(null);
 
   const startingRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
   const intentionalCloseRef = useRef<boolean>(false);
   const isMutedRef = useRef<boolean>(false);
   const voiceStateRef = useRef<VoiceState>("ready");
   const sessionIdRef = useRef<string | null>(null);
+  const inFlightProposalIdsRef = useRef<Set<string>>(new Set());
   const onChangeRef = useRef(onOperationalChange);
 
   useEffect(() => {
@@ -329,6 +331,11 @@ export function useVoiceSession(onOperationalChange?: () => void) {
         analyserRef.current = analyser;
         startPlaybackMeter();
 
+        if (!mountedRef.current || intentionalCloseRef.current) {
+          cleanupResources();
+          return;
+        }
+
         if (useMic) {
           if (!navigator.mediaDevices?.getUserMedia) {
             throw new Error(
@@ -351,6 +358,12 @@ export function useVoiceSession(onOperationalChange?: () => void) {
             throw new Error(formatMicrophoneError(micErr));
           }
 
+          if (!mountedRef.current || intentionalCloseRef.current) {
+            stream.getTracks().forEach((track) => track.stop());
+            cleanupResources();
+            return;
+          }
+
           setMicAvailable(true);
           mediaStreamRef.current = stream;
 
@@ -361,6 +374,10 @@ export function useVoiceSession(onOperationalChange?: () => void) {
           captureCtxRef.current = captureCtx;
 
           await captureCtx.audioWorklet.addModule("/audio-worklet-processor.js");
+          if (!mountedRef.current || intentionalCloseRef.current) {
+            cleanupResources();
+            return;
+          }
           const sourceNode = captureCtx.createMediaStreamSource(stream);
           const workletNode = new AudioWorkletNode(captureCtx, "pcm-capture-processor");
 
@@ -394,6 +411,11 @@ export function useVoiceSession(onOperationalChange?: () => void) {
         }
 
         const created = await createVoiceSession(mode, displayName);
+        if (!mountedRef.current || intentionalCloseRef.current) {
+          void endVoiceSession(created.id).catch(() => {});
+          cleanupResources();
+          return;
+        }
         setSession(created);
         sessionIdRef.current = created.id;
 
@@ -537,6 +559,10 @@ export function useVoiceSession(onOperationalChange?: () => void) {
   }, []);
 
   const confirmProposal = useCallback(async (proposalId: string) => {
+    if (inFlightProposalIdsRef.current.has(proposalId)) {
+      return;
+    }
+    inFlightProposalIdsRef.current.add(proposalId);
     setProposals((prev) =>
       prev.map((item) =>
         item.proposal_id === proposalId ? { ...item, executing: true } : item
@@ -563,10 +589,16 @@ export function useVoiceSession(onOperationalChange?: () => void) {
         )
       );
       setErrorMessage(msg);
+    } finally {
+      inFlightProposalIdsRef.current.delete(proposalId);
     }
   }, []);
 
   const cancelProposal = useCallback(async (proposalId: string) => {
+    if (inFlightProposalIdsRef.current.has(proposalId)) {
+      return;
+    }
+    inFlightProposalIdsRef.current.add(proposalId);
     setProposals((prev) =>
       prev.map((item) =>
         item.proposal_id === proposalId ? { ...item, executing: true } : item
@@ -583,6 +615,8 @@ export function useVoiceSession(onOperationalChange?: () => void) {
         )
       );
       setErrorMessage(msg);
+    } finally {
+      inFlightProposalIdsRef.current.delete(proposalId);
     }
   }, []);
 
@@ -609,13 +643,23 @@ export function useVoiceSession(onOperationalChange?: () => void) {
   }, [cleanupResources]);
 
   useEffect(() => {
-    return () => {
+    mountedRef.current = true;
+
+    const handlePageExit = () => {
       intentionalCloseRef.current = true;
       const activeId = sessionIdRef.current;
       cleanupResources();
       if (activeId) {
+        sessionIdRef.current = null;
         void endVoiceSession(activeId).catch(() => {});
       }
+    };
+
+    window.addEventListener("pagehide", handlePageExit);
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener("pagehide", handlePageExit);
+      handlePageExit();
     };
   }, [cleanupResources]);
 

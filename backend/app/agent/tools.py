@@ -40,14 +40,18 @@ class SessionToolContext:
     settings: Settings
     user_turn_seq: int = 0
     proposal_turn_seq: dict[str, int] = field(default_factory=dict)
+    last_user_text: str = ""
 
-    def mark_user_activity(self) -> None:
+    def mark_user_activity(self, text: str | None = None) -> None:
         """Record that a real user speech or text turn occurred."""
         self.user_turn_seq += 1
+        if text is not None:
+            self.last_user_text = text.strip().lower()
 
     def record_proposal(self, proposal_id: str) -> None:
         """Bind a newly created proposal to the turn in which it was proposed."""
         self.proposal_turn_seq[proposal_id] = self.user_turn_seq
+        self.last_user_text = ""
 
     def can_spoken_confirm(self, proposal_id: str) -> bool:
         """Verify that user input occurred strictly after the proposal was created."""
@@ -55,6 +59,33 @@ class SessionToolContext:
         if created_seq is None:
             return False
         return self.user_turn_seq > created_seq
+
+    def is_explicit_rejection(self) -> bool:
+        """Detect clear negative confirmation utterances in the latest user text."""
+        text = self.last_user_text.strip(" .,!?")
+        if not text:
+            return False
+        rejection_phrases = {
+            "no",
+            "nahi",
+            "nahin",
+            "nope",
+            "cancel",
+            "mat karo",
+            "mat",
+            "don't",
+            "dont",
+            "stop",
+            "ruko",
+        }
+        if text in rejection_phrases:
+            return True
+        positive_tokens = ("yes", "haan", "han", "confirm", "save", "kar do", "theek")
+        if (text.startswith("no ") or text.startswith("nahi ")) and not any(
+            pos in text for pos in positive_tokens
+        ):
+            return True
+        return False
 
 
 def get_gemini_tool_declarations() -> list[types.Tool]:
@@ -693,6 +724,19 @@ def dispatch_tool_call(
                     db_path, proposal_id, session_id=ctx.session.id
                 )
             else:
+                if ctx.is_explicit_rejection():
+                    return (
+                        {
+                            "error": {
+                                "code": "user_cancellation_detected",
+                                "message": (
+                                    "The user's latest response looks like a cancellation or "
+                                    "rejection. Clarify or cancel instead of committing."
+                                ),
+                            }
+                        },
+                        events,
+                    )
                 outcome = confirm_pending_action(
                     db_path, proposal_id, session_id=ctx.session.id
                 )
