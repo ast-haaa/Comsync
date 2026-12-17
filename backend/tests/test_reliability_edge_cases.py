@@ -317,7 +317,7 @@ def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path) -> None:
     vad = cfg.realtime_input_config.automatic_activity_detection
     assert vad is not None
     assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_HIGH
-    assert vad.silence_duration_ms is None
+    assert vad.silence_duration_ms == 700
     assert vad.end_of_speech_sensitivity is None
 
     client = genai.Client(api_key="test-key")
@@ -855,9 +855,10 @@ def test_language_adaptation_instructions_present(tmp_path: Path) -> None:
     ses = create_session(db_file, SessionCreate(mode="incoming", display_name="Priya"))
     settings = _make_settings(db_file)
     instruction = build_session_instruction(ses, settings)
-    assert "Language Adaptation Rules" in instruction
+    assert "Language Rules" in instruction
     assert "Please speak in English" in instruction
     assert "Kripya iski pushti karein" in instruction
+    assert "Tomorrow =" in instruction
     assert "Shift Mode: incoming" in instruction
     assert "Haan, confirm hai" not in instruction
 
@@ -991,6 +992,201 @@ def test_single_chunk_unfinished_ha_transcription_confirms(
             saved = list_tasks(db_file)
             assert len(saved) == 1
             assert saved[0].location == "Lab 2"
+    finally:
+        app.state.live_connector = None
+        get_settings.cache_clear()
+
+
+def test_auto_extraction_normalization_and_asset_fallback_lookup(tmp_path: Path) -> None:
+    """Verify omitted description/priority normalization and asset-in-title fallback lookup."""
+    db_file = tmp_path / "extract_norm.db"
+    init_db(db_file)
+    settings = _make_settings(db_file)
+    ses = create_session(db_file, SessionCreate(mode="outgoing"))
+    ctx = SessionToolContext(session=ses, settings=settings)
+
+    # Description omitted + priority alias 'urgent' -> staged cleanly without extra prompts
+    resp, evts = dispatch_tool_call(
+        "create_tasks",
+        {
+            "tasks": [
+                {
+                    "title": "Lab 3 projector not starting",
+                    "location": "Lab 3",
+                    "priority": "urgent",
+                    "priority_reason": "10 AM seminar tomorrow",
+                }
+            ]
+        },
+        ctx,
+    )
+    assert "output" in resp
+    assert resp["output"]["status"] == "awaiting_confirmation"
+    prop_id = resp["output"]["proposal_id"]
+    assert any(e["type"] == "proposal_created" for e in evts)
+    assert list_tasks(db_file) == []  # Never auto-saved before explicit approval
+
+    ctx.mark_user_activity("Okay")
+    assert match_confirmation_intent("Okay") == "confirm"
+    assert match_confirmation_intent("Ok what is pending") == "none"
+
+    c_resp, _ = dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": prop_id, "decision": "confirm"},
+        ctx,
+    )
+    assert c_resp["output"]["confirmation_status"] == "confirmed"
+    saved = list_tasks(db_file)
+    assert len(saved) == 1
+    assert saved[0].priority.value == "High"
+
+    # Incoming session updates via asset_identifier='Projector' even though DB asset_identifier=None
+    ses_in = create_session(db_file, SessionCreate(mode="incoming"))
+    ctx_in = SessionToolContext(session=ses_in, settings=settings)
+    upd_resp, _ = dispatch_tool_call(
+        "update_task",
+        {"location": "Computer Lab 3", "asset_identifier": "Projector", "status": "Resolved"},
+        ctx_in,
+    )
+    assert "output" in upd_resp
+    upd_prop = upd_resp["output"]["proposal_id"]
+    ctx_in.mark_user_activity("Yes")
+    upd_c, _ = dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": upd_prop, "decision": "confirm"},
+        ctx_in,
+    )
+    assert upd_c["output"]["confirmation_status"] == "confirmed"
+    assert list_tasks(db_file)[0].status == TaskStatus.RESOLVED
+
+
+def test_barge_in_interrupted_preserves_user_confirmation_buffer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Barge-in interrupted event must not discard user's partial/preceding spoken confirmation."""
+    db_file = tmp_path / "bargein_preserve.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    get_settings.cache_clear()
+
+    turns = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_bi_1",
+                                name="create_tasks",
+                                args={
+                                    "tasks": [
+                                        {
+                                            "title": "Switch 2 power fault",
+                                            "description": "No power on rack switch 2.",
+                                            "location": "Network Room",
+                                            "asset_identifier": "Switch 2",
+                                            "priority": "High",
+                                        }
+                                    ]
+                                },
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=None,
+                    go_away=None,
+                )
+            ],
+        },
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="Shall I save Switch 2?",
+                            finished=True,
+                        ),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {
+            "wait_for_input": True,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="हां", finished=None),
+                        output_transcription=None,
+                        interrupted=True,
+                        model_turn=None,
+                        turn_complete=False,
+                    ),
+                    go_away=None,
+                ),
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="Saved.", finished=True),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                ),
+            ],
+        },
+        {"wait_for_input": True, "messages": []},
+    ]
+
+    class _AudioQueueSession(_QueuedVoiceSession):
+        async def send_realtime_input(self, **kwargs) -> None:
+            if kwargs.get("audio") is not None:
+                self._input_queue.put_nowait(None)
+            await super().send_realtime_input(**kwargs)
+
+    try:
+        with TestClient(app) as client:
+            ses = client.post("/api/sessions", json={"mode": "outgoing"}).json()
+            app.state.live_connector = None
+
+            @asynccontextmanager
+            async def conn(_s, _c):
+                yield _AudioQueueSession(turns)
+
+            app.state.live_connector = conn
+            with client.websocket_connect(f"/ws/voice/{ses['id']}") as ws:
+                assert ws.receive_json()["state"] == "listening"
+                while True:
+                    evt = ws.receive_json()
+                    if evt.get("type") == "status" and evt.get("state") == "awaiting_confirmation":
+                        break
+                ws.send_bytes((b"\x00\x05") * 800)
+                while True:
+                    evt = ws.receive_json()
+                    if (
+                        evt.get("type") == "proposal_resolved"
+                        and evt["decision"]["confirmation_status"] == "confirmed"
+                    ):
+                        break
+                ws.send_json({"type": "end_session"})
+
+            assert len(list_tasks(db_file)) == 1
     finally:
         app.state.live_connector = None
         get_settings.cache_clear()

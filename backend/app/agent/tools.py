@@ -36,6 +36,11 @@ logger = logging.getLogger("shiftrelay.tools")
 
 CONFIRM_PHRASES: frozenset[str] = frozenset(
     {
+        "ok",
+        "okay",
+        "alright",
+        "all right",
+        "fine",
         "yes",
         "yes please",
         "yes do",
@@ -89,6 +94,7 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "ha",
         "haa",
         "haaa",
+        "ji",
         "haanji",
         "hanji",
         "ji haan",
@@ -106,11 +112,13 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "ha kardo",
         "kar do",
         "kardo",
+        "karo",
         "kar do please",
         "kar dijiye",
         "haan kar dijiye",
         "bana do",
         "banado",
+        "banao",
         "haan bana do",
         "ha bana do",
         "save kar do",
@@ -128,6 +136,7 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "bilkul",
         "bilkul kar do",
         "haan bilkul",
+        "जी",
         "हां",
         "हा",
         "जी हां",
@@ -145,6 +154,7 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "कन्फर्म कर दो",
         "हां कन्फर्म कर दो",
         "कर दो",
+        "करो",
         "जी कर दो",
         "जी हां कर दो",
         "हा कर दो",
@@ -152,6 +162,7 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "कर दीजिए",
         "हां कर दीजिए",
         "बना दो",
+        "बनाओ",
         "हा बना दो",
         "बना दीजिए",
         "सेव कर दो",
@@ -160,6 +171,7 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "सेव करो",
         "हां सेव करो",
         "सेव कीजिए",
+        "ठीक है",
         "ठीक है कर दो",
         "ठीक है बना दो",
         "हां कर दो",
@@ -208,6 +220,14 @@ CONTRADICTION_OR_CONTENT_TOKENS: frozenset[str] = frozenset(
         "wait",
         "hold",
         "unsure",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "how",
+        "else",
         "shayad",
         "system",
         "lab",
@@ -220,6 +240,12 @@ CONTRADICTION_OR_CONTENT_TOKENS: frozenset[str] = frozenset(
         "par",
         "badal",
         "galat",
+        "kya",
+        "kab",
+        "kaun",
+        "kahan",
+        "kaise",
+        "later",
     }
 )
 
@@ -509,15 +535,15 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
             name="generate_handover",
             description=(
                 "Validate and stage a structured shift handover snapshot grounded in live SQLite "
-                "tasks as a pending proposal (does NOT persist yet). Call this BEFORE asking the "
-                "user to confirm saving the handover."
+                "tasks as a pending proposal (does NOT persist yet). Call list_tasks first if current "
+                "tasks are not yet in context, then call this BEFORE asking confirmation to save."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "summary": types.Schema(
                         type=types.Type.STRING,
-                        description="Concise factual summary of the shift handover.",
+                        description="Concise factual summary naming specific open/completed tasks and deadlines.",
                     ),
                     "created_by": types.Schema(
                         type=types.Type.STRING,
@@ -585,18 +611,34 @@ def _parse_optional_enum(raw: Any, enum_cls: Any, field_name: str) -> Any:
 
 
 def _normalize_create_task_item(raw_item: dict[str, Any]) -> dict[str, Any]:
-    """Normalize minor alias keys without inventing missing domain data."""
+    """Normalize minor alias keys and backfill title/description cleanly without inventing facts."""
     normalized = dict(raw_item)
     if "asset_identifier" not in normalized and "asset" in normalized:
         normalized["asset_identifier"] = normalized["asset"]
     if "due_at" not in normalized and "deadline" in normalized:
         normalized["due_at"] = normalized["deadline"]
-    if not str(normalized.get("title") or "").strip() and str(
-        normalized.get("description") or ""
-    ).strip():
-        desc = str(normalized["description"]).strip()
-        asset = str(normalized.get("asset_identifier") or "").strip()
-        normalized["title"] = f"{asset}: {desc}"[:120] if asset else desc[:120]
+
+    title_str = str(normalized.get("title") or "").strip()
+    desc_str = str(normalized.get("description") or "").strip()
+    asset = str(normalized.get("asset_identifier") or "").strip()
+    loc = str(normalized.get("location") or "").strip()
+
+    if not title_str and desc_str:
+        normalized["title"] = f"{asset}: {desc_str}"[:120] if asset else desc_str[:120]
+    if not desc_str and title_str:
+        context_bits = [part for part in (loc, asset) if part]
+        normalized["description"] = (
+            f"{title_str} ({', '.join(context_bits)})" if context_bits else title_str
+        )
+
+    raw_prio = str(normalized.get("priority") or "").strip().lower()
+    if raw_prio in {"urgent", "critical", "high", "p0", "p1"}:
+        normalized["priority"] = TaskPriority.HIGH.value
+    elif raw_prio in {"normal", "medium", "moderate", "p2"}:
+        normalized["priority"] = TaskPriority.MEDIUM.value
+    elif raw_prio in {"low", "minor", "p3"}:
+        normalized["priority"] = TaskPriority.LOW.value
+
     return normalized
 
 

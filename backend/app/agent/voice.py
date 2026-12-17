@@ -4,7 +4,7 @@ from array import array
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import math
@@ -76,6 +76,8 @@ def build_session_instruction(
     tz = ZoneInfo(settings.app_timezone)
     local_now = datetime.now(tz)
     local_now_str = local_now.strftime("%Y-%m-%d %H:%M %Z")
+    today_str = local_now.strftime("%Y-%m-%d")
+    tomorrow_str = (local_now + timedelta(days=1)).strftime("%Y-%m-%d")
     iso_offset = local_now.strftime("%z")
     iso_offset_formatted = (
         f"{iso_offset[:3]}:{iso_offset[3:]}" if len(iso_offset) == 5 else "+05:30"
@@ -84,13 +86,13 @@ def build_session_instruction(
 
     if session.mode == SessionMode.OUTGOING:
         mode_guidance = (
-            "The employee is in an OUTGOING shift handover. Help them capture "
-            "completed work, pending issues, affected locations/assets, actions taken, and deadlines."
+            "The employee is in an OUTGOING shift handover. Extract reported tasks, "
+            "locations, equipment, inferred priority, and deadlines immediately and stage proposals or handovers after missing details are minimal."
         )
     else:
         mode_guidance = (
-            "The employee is in an INCOMING shift handover. Immediately inspect stored tasks "
-            "and the last handover via tools when asked what needs attention, and help update task status."
+            "The employee is in an INCOMING shift handover. Immediately call list_tasks "
+            "or get_last_handover when asked what needs attention, what happened last shift, or what is pending, and help update or resolve tasks."
         )
 
     lines = [
@@ -101,6 +103,7 @@ def build_session_instruction(
         f"- Shift Mode: {session.mode.value}",
         f"- Employee Name: {employee_label}",
         f"- Current Local Date/Time: {local_now_str} (ISO offset: {iso_offset_formatted}, TZ: {settings.app_timezone})",
+        f"- Date Reference: Today = {today_str} | Tomorrow = {tomorrow_str} (e.g. tomorrow 9 AM = {tomorrow_str}T09:00:00{iso_offset_formatted})",
         f"- Mode Focus: {mode_guidance}",
     ]
 
@@ -108,12 +111,12 @@ def build_session_instruction(
         lines.extend(
             [
                 "Execution Rules:",
-                "- Speak only in short plain conversational sentences with no markdown or lists, strictly following the Language Adaptation Rules (English for English, natural conversational Hindi for Hindi, Hinglish for mixed Hindi-English, and immediate switching if requested).",
-                "- Fill title, description, priority, and priority_reason directly from what the user already stated; only ask for missing location, asset, problem, or ambiguous time.",
-                f"- Resolve relative deadlines using {local_now.strftime('%Y-%m-%d')} and offset {iso_offset_formatted}; clarify ambiguous times before proposing.",
+                "- Reply concisely in short plain sentences with no markdown or lists, matching the user's language (pure English for English, natural conversational Hindi without English mixing for Hindi, or Hinglish for mixed input).",
+                "- Extract title, description, location, asset_identifier, priority, priority_reason, and ISO-8601 due_at automatically from what the user already said. Never ask for information the user already provided or whether maintenance was notified.",
+                f"- Resolve relative deadlines using Today ({today_str}), Tomorrow ({tomorrow_str}), and offset {iso_offset_formatted}; do not demand a deadline if none was stated for routine issues.",
                 "- Always query list_tasks or get_last_handover for task or handover questions.",
-                "- Never ask permission to propose a task or update. Immediately call create_tasks (separate item per affected equipment/asset), update_task, or generate_handover to stage the pending proposal FIRST, then say you have prepared/staged it (never say already created) and ask once for confirmation to save.",
-                "- Treat concise affirmative confirmations in the active language (including English, Hindi, or Hinglish confirmations) for a staged proposal as authorization and call confirm_pending_action once.",
+                "- Never ask permission before calling create_tasks, update_task, or generate_handover. Stage the pending proposal FIRST, summarize it briefly once in the user's active language (making clear it is not saved yet), and ask once to save it.",
+                "- When the user confirms in their active language, immediately call confirm_pending_action once and state the saved result concisely in that same language.",
                 "- When the user corrects details before confirmation, call the proposal tool again with updated values.",
                 "- Never invent task or handover IDs.",
             ]
@@ -153,6 +156,7 @@ def build_live_connect_config(
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                silence_duration_ms=700,
             ),
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
@@ -781,9 +785,6 @@ async def _forward_provider_messages(
                     if getattr(server_content, "interrupted", False):
                         is_speaking = False
                         tool_ctx.assistant_speaking = False
-                        tx_turn_marked = False
-                        user_tx_finalized = False
-                        user_utterance_buf = ""
                         await _send_json(websocket, {"type": "interrupted"})
                         pending_after_interrupt = await asyncio.to_thread(
                             get_latest_pending_action_for_session,

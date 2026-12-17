@@ -484,6 +484,32 @@ def resolve_task_candidates(
         asset_identifier=asset_identifier,
         search_query=title_query,
     )
+    if not matches and asset_identifier and asset_identifier.strip() and not title_query:
+        matches = list_tasks(
+            db_path,
+            location=location,
+            search_query=asset_identifier,
+        )
+    if not matches and location and location.strip():
+        loc_tail = re.sub(
+            r"^(?:computer\s+|it\s+|network\s+)",
+            "",
+            location.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+        if loc_tail and loc_tail.lower() != location.strip().lower():
+            matches = list_tasks(
+                db_path,
+                location=loc_tail,
+                asset_identifier=asset_identifier,
+                search_query=title_query,
+            )
+            if not matches and asset_identifier and asset_identifier.strip() and not title_query:
+                matches = list_tasks(
+                    db_path,
+                    location=loc_tail,
+                    search_query=asset_identifier,
+                )
     active_matches = [m for m in matches if m.status != TaskStatus.RESOLVED]
     candidates = active_matches if active_matches else matches
 

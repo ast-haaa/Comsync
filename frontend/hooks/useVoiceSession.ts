@@ -714,76 +714,94 @@ export function useVoiceSession(onOperationalChange?: () => void) {
     }
   }, []);
 
-  const sendTextFallback = useCallback((text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || wsRef.current?.readyState !== WebSocket.OPEN) {
-      return false;
-    }
-    wsRef.current.send(JSON.stringify({ type: "text_input", text: trimmed }));
-    return true;
-  }, []);
-
-  const confirmProposal = useCallback(async (proposalId: string) => {
-    if (inFlightProposalIdsRef.current.has(proposalId)) {
-      return;
-    }
-    inFlightProposalIdsRef.current.add(proposalId);
-    setProposals((prev) =>
-      prev.map((item) =>
-        item.proposal_id === proposalId ? { ...item, executing: true } : item
-      )
-    );
-    try {
-      const decision = await confirmProposalApi(proposalId);
-      setProposals((prev) => applyProposalDecision(prev, decision));
-      if (decision.confirmation_status === "confirmed") {
-        onChangeRef.current?.();
+  const sendTextFallback = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || wsRef.current?.readyState !== WebSocket.OPEN) {
+        return false;
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Confirmation failed.";
-      setProposals((prev) =>
-        prev.map((item) =>
-          item.proposal_id === proposalId
-            ? {
-                ...item,
-                executing: false,
-                confirmation_status: "failed",
-                decision_message: msg,
-              }
-            : item
-        )
-      );
-      setErrorMessage(msg);
-    } finally {
-      inFlightProposalIdsRef.current.delete(proposalId);
-    }
-  }, []);
+      pendingPostPlaybackStateRef.current = null;
+      playbackCooldownUntilRef.current = 0;
+      stopPlaybackQueue();
+      wsRef.current.send(JSON.stringify({ type: "text_input", text: trimmed }));
+      return true;
+    },
+    [stopPlaybackQueue]
+  );
 
-  const cancelProposal = useCallback(async (proposalId: string) => {
-    if (inFlightProposalIdsRef.current.has(proposalId)) {
-      return;
-    }
-    inFlightProposalIdsRef.current.add(proposalId);
-    setProposals((prev) =>
-      prev.map((item) =>
-        item.proposal_id === proposalId ? { ...item, executing: true } : item
-      )
-    );
-    try {
-      const decision = await cancelProposalApi(proposalId);
-      setProposals((prev) => applyProposalDecision(prev, decision));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Cancellation failed.";
+  const confirmProposal = useCallback(
+    async (proposalId: string) => {
+      if (inFlightProposalIdsRef.current.has(proposalId)) {
+        return;
+      }
+      inFlightProposalIdsRef.current.add(proposalId);
+      pendingPostPlaybackStateRef.current = null;
+      playbackCooldownUntilRef.current = 0;
+      stopPlaybackQueue();
       setProposals((prev) =>
         prev.map((item) =>
-          item.proposal_id === proposalId ? { ...item, executing: false } : item
+          item.proposal_id === proposalId ? { ...item, executing: true } : item
         )
       );
-      setErrorMessage(msg);
-    } finally {
-      inFlightProposalIdsRef.current.delete(proposalId);
-    }
-  }, []);
+      try {
+        const decision = await confirmProposalApi(proposalId);
+        setProposals((prev) => applyProposalDecision(prev, decision));
+        if (decision.confirmation_status === "confirmed") {
+          onChangeRef.current?.();
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Confirmation failed.";
+        setProposals((prev) =>
+          prev.map((item) =>
+            item.proposal_id === proposalId
+              ? {
+                  ...item,
+                  executing: false,
+                  confirmation_status: "failed",
+                  decision_message: msg,
+                }
+              : item
+          )
+        );
+        setErrorMessage(msg);
+      } finally {
+        inFlightProposalIdsRef.current.delete(proposalId);
+      }
+    },
+    [stopPlaybackQueue]
+  );
+
+  const cancelProposal = useCallback(
+    async (proposalId: string) => {
+      if (inFlightProposalIdsRef.current.has(proposalId)) {
+        return;
+      }
+      inFlightProposalIdsRef.current.add(proposalId);
+      pendingPostPlaybackStateRef.current = null;
+      playbackCooldownUntilRef.current = 0;
+      stopPlaybackQueue();
+      setProposals((prev) =>
+        prev.map((item) =>
+          item.proposal_id === proposalId ? { ...item, executing: true } : item
+        )
+      );
+      try {
+        const decision = await cancelProposalApi(proposalId);
+        setProposals((prev) => applyProposalDecision(prev, decision));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Cancellation failed.";
+        setProposals((prev) =>
+          prev.map((item) =>
+            item.proposal_id === proposalId ? { ...item, executing: false } : item
+          )
+        );
+        setErrorMessage(msg);
+      } finally {
+        inFlightProposalIdsRef.current.delete(proposalId);
+      }
+    },
+    [stopPlaybackQueue]
+  );
 
   const endSession = useCallback(async () => {
     intentionalCloseRef.current = true;
