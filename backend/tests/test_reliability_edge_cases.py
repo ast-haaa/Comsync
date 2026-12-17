@@ -259,10 +259,16 @@ def test_hinglish_confirmation_intents_and_no_pending_guard(tmp_path: Path) -> N
         "Kar do",
         "Bana do",
         "Theek hai, kar do",
+        "जी हां",
+        "जी हाँ",
+        "हाँ, कर दो",
+        "कन्फर्म कर दो",
+        "हाँ कन्फर्म है",
+        "ठीक है, कर दो",
     ):
         assert match_confirmation_intent(phrase) == "confirm", phrase
 
-    for cancel_phrase in ("Nahi", "Cancel", "Mat karo", "Cancel kar do"):
+    for cancel_phrase in ("Nahi", "Cancel", "Mat karo", "Cancel kar do", "नहीं", "मत करो"):
         assert match_confirmation_intent(cancel_phrase) == "cancel", cancel_phrase
 
     for non_confirm in (
@@ -293,9 +299,9 @@ def test_hinglish_confirmation_intents_and_no_pending_guard(tmp_path: Path) -> N
 
 
 def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path) -> None:
-    """Verify tool schemas serialize canonical 'parameters' and low-latency config for Gemini Live."""
+    """Verify tool schemas serialize canonical 'parameters' and omit incompatible 1011 settings."""
     from google import genai
-    from google.genai import _live_converters
+    from google.genai import _live_converters, types
 
     settings = Settings(
         gemini_api_key="test-key",
@@ -306,10 +312,13 @@ def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path) -> None:
         "Test instruction",
         tools=get_gemini_tool_declarations(),
     )
-    assert cfg.thinking_config is not None
-    assert cfg.thinking_config.thinking_budget == 0
+    assert cfg.thinking_config is None
     assert cfg.realtime_input_config is not None
-    assert cfg.realtime_input_config.automatic_activity_detection is not None
+    vad = cfg.realtime_input_config.automatic_activity_detection
+    assert vad is not None
+    assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_HIGH
+    assert vad.silence_duration_ms is None
+    assert vad.end_of_speech_sensitivity is None
 
     client = genai.Client(api_key="test-key")
     wire_payload = _live_converters._LiveConnectParameters_to_mldev(
@@ -335,9 +344,13 @@ class _QueuedVoiceSession:
         self._idx = 0
         self._input_queue: asyncio.Queue[None] = asyncio.Queue()
         self.client_contents: list[dict] = []
+        self.realtime_texts: list[str] = []
         self.tool_responses: list[list] = []
 
     async def send_realtime_input(self, **kwargs) -> None:
+        if kwargs.get("text") is not None:
+            self.realtime_texts.append(str(kwargs["text"]))
+            self._input_queue.put_nowait(None)
         return None
 
     async def send_client_content(self, **kwargs) -> None:
@@ -668,6 +681,316 @@ def test_spoken_db_failure_emits_proposal_failed_without_false_success(
                 ws.send_json({"type": "end_session"})
 
             assert list_tasks(db_file) == []
+    finally:
+        app.state.live_connector = None
+        get_settings.cache_clear()
+
+
+class _DroppingSession(_QueuedVoiceSession):
+    """Simulates a transient 1011 drop mid-session after yielding initial steps."""
+
+    async def receive(self):
+        async for item in super().receive():
+            yield item
+        raise RuntimeError("received 1011 (internal error) Internal error occurred.")
+
+
+def test_bounded_provider_reconnect_preserves_pending_state_without_replay(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify 1 bounded reconnect preserves pending proposal and executes Hindi 'जी हां' once."""
+    db_file = tmp_path / "reconnect_preserve.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    get_settings.cache_clear()
+
+    first_steps = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_drop_1",
+                                name="create_tasks",
+                                args={
+                                    "tasks": [
+                                        {
+                                            "title": "System 16 not working",
+                                            "description": "No display in Lab 2",
+                                            "location": "Lab 2",
+                                            "asset_identifier": "System 16",
+                                            "priority": "High",
+                                        }
+                                    ]
+                                },
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="Shall I create System 16 task?", finished=True
+                        ),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+    ]
+    second_steps = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(
+                            text="जी हां", finished=True
+                        ),
+                        output_transcription=SimpleNamespace(
+                            text="Done.", finished=True
+                        ),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {
+            "wait_for_input": True,
+            "messages": [],
+        },
+    ]
+
+    configs_seen: list[str] = []
+    attempt_num = 0
+
+    @asynccontextmanager
+    async def recovering_connector(_s, config):
+        nonlocal attempt_num
+        configs_seen.append(str(config.system_instruction))
+        attempt_num += 1
+        if attempt_num == 1:
+            yield _DroppingSession(first_steps)
+        else:
+            yield _QueuedVoiceSession(second_steps)
+
+    try:
+        with TestClient(app) as client:
+            ses = client.post("/api/sessions", json={"mode": "outgoing"}).json()
+            app.state.live_connector = recovering_connector
+            with client.websocket_connect(f"/ws/voice/{ses['id']}") as ws:
+                assert ws.receive_json()["state"] == "listening"
+                saw_proposal = False
+                saw_warning = False
+                saw_resolved = False
+                while not (saw_proposal and saw_warning and saw_resolved):
+                    evt = json.loads(ws.receive_text())
+                    if evt.get("type") == "proposal_created":
+                        saw_proposal = True
+                    elif evt.get("type") == "warning":
+                        saw_warning = True
+                    elif (
+                        evt.get("type") == "proposal_resolved"
+                        and evt["decision"]["confirmation_status"] == "confirmed"
+                    ):
+                        saw_resolved = True
+                ws.send_json({"type": "end_session"})
+
+            assert len(configs_seen) == 2
+            assert "Recovered Connection State" in configs_seen[1]
+            saved = list_tasks(db_file)
+            assert len(saved) == 1
+            assert saved[0].asset_identifier == "System 16"
+    finally:
+        app.state.live_connector = None
+        get_settings.cache_clear()
+
+
+def test_short_ha_and_multilingual_confirmation_phrases() -> None:
+    """Confirm brief speech/ASR variations in English, Hindi, and Hinglish without false positives."""
+    for phrase in (
+        "Ha",
+        "ha.",
+        "Haa",
+        "हा",
+        "हाँ।",
+        "जी हाँ।",
+        "हां।",
+        "कर दो।",
+        "Haan, kar do.",
+        "Bana do.",
+        "Yes.",
+        "Confirm",
+        "Go ahead",
+    ):
+        assert match_confirmation_intent(phrase) == "confirm", f"Expected confirm for {phrase!r}"
+
+    for non_confirm in (
+        "Ha, actually change it to System 21",
+        "Haan lekin Lab 3 bhi hai",
+        "Ok maybe later",
+        "Hmm",
+    ):
+        assert match_confirmation_intent(non_confirm) == "none", (
+            f"Expected none for {non_confirm!r}"
+        )
+
+
+def test_language_adaptation_instructions_present(tmp_path: Path) -> None:
+    """Ensure session instructions enforce dynamic English/Hindi/Hinglish matching without Hindi lock-in."""
+    db_file = tmp_path / "lang_prompt.db"
+    init_db(db_file)
+    ses = create_session(db_file, SessionCreate(mode="incoming", display_name="Priya"))
+    settings = _make_settings(db_file)
+    instruction = build_session_instruction(ses, settings)
+    assert "Language Adaptation Rules" in instruction
+    assert "Please speak in English" in instruction
+    assert "Kripya iski pushti karein" in instruction
+    assert "Shift Mode: incoming" in instruction
+    assert "Haan, confirm hai" not in instruction
+
+
+def test_single_chunk_unfinished_ha_transcription_confirms(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A single loud PCM chunk + unfinished 'ha' transcription commits once on turn_complete."""
+    db_file = tmp_path / "ha_unfinished.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    get_settings.cache_clear()
+
+    turns = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_ha_1",
+                                name="create_tasks",
+                                args={
+                                    "tasks": [
+                                        {
+                                            "title": "Lab 2 AC not cooling",
+                                            "description": "AC blower running warm air.",
+                                            "location": "Lab 2",
+                                            "asset_identifier": "AC Unit 1",
+                                            "priority": "Medium",
+                                        }
+                                    ]
+                                },
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=None,
+                    go_away=None,
+                )
+            ],
+        },
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="I staged the Lab 2 AC task. Should I save it?",
+                            finished=True,
+                        ),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {
+            "wait_for_input": True,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="ha", finished=None),
+                        output_transcription=SimpleNamespace(text="Done.", finished=False),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {"wait_for_input": True, "messages": []},
+    ]
+
+    class _AudioQueueSession(_QueuedVoiceSession):
+        async def send_realtime_input(self, **kwargs) -> None:
+            if kwargs.get("audio") is not None:
+                self._input_queue.put_nowait(None)
+            await super().send_realtime_input(**kwargs)
+
+    fake_session = _AudioQueueSession(turns)
+
+    @asynccontextmanager
+    async def connector(_s, _cfg):
+        yield fake_session
+
+    try:
+        with TestClient(app) as client:
+            ses = client.post("/api/sessions", json={"mode": "outgoing"}).json()
+            app.state.live_connector = connector
+            with client.websocket_connect(f"/ws/voice/{ses['id']}") as ws:
+                assert ws.receive_json()["state"] == "listening"
+                saw_proposal = False
+                while not saw_proposal:
+                    evt = ws.receive_json()
+                    if evt.get("type") == "proposal_created":
+                        saw_proposal = True
+                while True:
+                    evt = ws.receive_json()
+                    if evt.get("type") == "status" and evt.get("state") == "awaiting_confirmation":
+                        break
+
+                # Send exactly ONE 50ms loud PCM frame for brief "ha" syllable (>220 RMS)
+                loud_chunk = (b"\x00\x05") * 800
+                ws.send_bytes(loud_chunk)
+
+                saw_finalize = False
+                saw_confirmed = False
+                while not (saw_finalize and saw_confirmed):
+                    evt = ws.receive_json()
+                    if evt.get("type") == "transcript_finalize" and evt.get("speaker") == "user":
+                        saw_finalize = True
+                    elif (
+                        evt.get("type") == "proposal_resolved"
+                        and evt["decision"]["confirmation_status"] == "confirmed"
+                    ):
+                        saw_confirmed = True
+                ws.send_json({"type": "end_session"})
+
+            saved = list_tasks(db_file)
+            assert len(saved) == 1
+            assert saved[0].location == "Lab 2"
     finally:
         app.state.live_connector = None
         get_settings.cache_clear()

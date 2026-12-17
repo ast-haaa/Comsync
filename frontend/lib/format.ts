@@ -44,7 +44,7 @@ export function formatHandoverPlainText(
   timeZone: string = DEFAULT_TIMEZONE
 ): string {
   const lines: string[] = [
-    `SHIFTRELAY HANDOVER #${handover.id}`,
+    "SHIFTRELAY HANDOVER",
     `Generated: ${formatDateTimeIST(handover.created_at, timeZone)} (${timeZone})`,
     `Reported by: ${handover.created_by || "Not specified"}`,
     "",
@@ -59,9 +59,9 @@ export function formatHandoverPlainText(
   } else {
     for (const item of handover.urgent_tasks) {
       lines.push(
-        `- [#${String(item.id ?? "")}] ${String(item.title ?? "")} | ${String(
-          item.location ?? ""
-        )}${item.asset_identifier ? ` (${String(item.asset_identifier)})` : ""} | Due: ${
+        `- ${String(item.title ?? "")} | ${String(item.location ?? "")}${
+          item.asset_identifier ? ` (${String(item.asset_identifier)})` : ""
+        } | Due: ${
           item.due_at ? formatDateTimeIST(String(item.due_at), timeZone) : "No deadline"
         }`
       );
@@ -74,9 +74,9 @@ export function formatHandoverPlainText(
   } else {
     for (const item of handover.pending_tasks) {
       lines.push(
-        `- [#${String(item.id ?? "")}] ${String(item.title ?? "")} (${String(
-          item.priority ?? ""
-        )}, ${String(item.status ?? "")}) — ${String(item.location ?? "")}${
+        `- ${String(item.title ?? "")} (${String(item.priority ?? "")}, ${String(
+          item.status ?? ""
+        )}) — ${String(item.location ?? "")}${
           item.asset_identifier ? ` / ${String(item.asset_identifier)}` : ""
         }`
       );
@@ -89,7 +89,7 @@ export function formatHandoverPlainText(
   } else {
     for (const item of handover.completed_tasks) {
       lines.push(
-        `- [#${String(item.id ?? "")}] ${String(item.title ?? "")}${
+        `- ${String(item.title ?? "")}${
           item.resolution_notes ? ` — ${String(item.resolution_notes)}` : ""
         }`
       );

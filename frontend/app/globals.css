@@ -3,12 +3,12 @@
 :root {
   --bg-main: #080808;
   --bg-secondary: #0d0d0d;
-  --bg-panel: #101010;
+  --bg-panel: #111111;
   --bg-hover: #181818;
-  --border-subtle: #2a2a2a;
-  --text-primary: #ffffff;
-  --text-secondary: #c8c8c8;
-  --text-muted: #8f8f8f;
+  --border-subtle: #242424;
+  --text-primary: #f5f5f5;
+  --text-secondary: #a1a1a1;
+  --text-muted: #666666;
 }
 
 @theme inline {
@@ -62,4 +62,19 @@ option {
 
 *::-webkit-scrollbar-thumb:hover {
   background: #474747;
+}
+
+@keyframes cardIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-card-in {
+  animation: cardIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }

@@ -51,13 +51,22 @@ function mergeTranscriptEntries(
   isFinal: boolean
 ): TranscriptEntry[] {
   const cleaned = incomingText.replace(/\s+/g, " ");
-  if (!cleaned.trim()) {
+  const trimmedIncoming = cleaned.trim();
+  if (!trimmedIncoming) {
     return prev;
   }
 
   const last = prev[prev.length - 1];
   if (last && last.speaker === speaker && !last.isFinal) {
-    const nextText = cleaned.startsWith(last.text) ? cleaned : `${last.text}${cleaned}`;
+    const lastTrimmed = last.text.trim();
+    let nextText: string;
+    if (trimmedIncoming.startsWith(lastTrimmed)) {
+      nextText = trimmedIncoming;
+    } else if (lastTrimmed === trimmedIncoming || lastTrimmed.endsWith(trimmedIncoming)) {
+      nextText = last.text;
+    } else {
+      nextText = `${last.text}${cleaned}`;
+    }
 
     return [
       ...prev.slice(0, -1),
@@ -67,6 +76,10 @@ function mergeTranscriptEntries(
         isFinal,
       },
     ];
+  }
+
+  if (last && last.speaker === speaker && last.isFinal && last.text.trim() === trimmedIncoming) {
+    return prev;
   }
 
   return [
@@ -298,7 +311,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
     source.onended = () => {
       activeSourcesRef.current.delete(source);
       if (activeSourcesRef.current.size === 0) {
-        playbackCooldownUntilRef.current = Date.now() + 380;
+        playbackCooldownUntilRef.current = Date.now() + 150;
         publishAudioLevel(0, true);
         const queuedState = pendingPostPlaybackStateRef.current;
         if (queuedState) {
@@ -445,17 +458,21 @@ export function useVoiceSession(onOperationalChange?: () => void) {
             }
 
             const micLevel = Number(event.data.level || 0);
-            const playbackActive =
-              activeSourcesRef.current.size > 0 ||
-              Date.now() < playbackCooldownUntilRef.current;
+            const activelyPlaying = activeSourcesRef.current.size > 0;
+            const inTailCooldown = !activelyPlaying && Date.now() < playbackCooldownUntilRef.current;
 
-            if (playbackActive) {
+            if (activelyPlaying) {
               if (micLevel >= 0.08) {
                 bargeInChunksRef.current += 1;
               } else {
                 bargeInChunksRef.current = 0;
               }
               if (bargeInChunksRef.current < 2) {
+                return;
+              }
+            } else if (inTailCooldown) {
+              bargeInChunksRef.current = 0;
+              if (micLevel < 0.04) {
                 return;
               }
             } else {
@@ -466,7 +483,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
             if (socket && socket.readyState === WebSocket.OPEN) {
               socket.send(event.data.pcmBuffer);
             }
-            if (!playbackActive) {
+            if (!activelyPlaying) {
               publishAudioLevel(micLevel * 4.5);
             }
           };
@@ -555,12 +572,25 @@ export function useVoiceSession(onOperationalChange?: () => void) {
               const text = payload.text;
               const isFinal = Boolean(payload.is_final);
               setTranscript((prev) => mergeTranscriptEntries(prev, speaker, text, isFinal));
+            } else if (payload.type === "transcript_finalize" && payload.speaker) {
+              const targetSpeaker = payload.speaker;
+              setTranscript((prev) => finalizeSpeakerTranscript(prev, targetSpeaker));
             } else if (payload.type === "proposal_created" && payload.proposal) {
               const incoming = payload.proposal;
               hasPendingProposalRef.current = incoming.confirmation_status === "pending";
               setProposals((prev) => [
                 incoming,
-                ...prev.filter((p) => p.proposal_id !== incoming.proposal_id),
+                ...prev
+                  .filter((p) => p.proposal_id !== incoming.proposal_id)
+                  .map((p) =>
+                    p.confirmation_status === "pending"
+                      ? {
+                          ...p,
+                          confirmation_status: "cancelled" as const,
+                          decision_message: "Updated with newer details.",
+                        }
+                      : p
+                  ),
               ]);
             } else if (payload.type === "proposal_executing" && payload.proposal_id) {
               const targetId = payload.proposal_id;

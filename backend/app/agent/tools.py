@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 from typing import Any, Literal
+import unicodedata
 
 from google.genai import types
 
@@ -37,52 +38,84 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
     {
         "yes",
         "yes please",
+        "yes do",
+        "yes do it",
+        "yes create",
+        "yes create it",
+        "yes save",
+        "yes save it",
+        "yes save them",
+        "yes save the tasks",
+        "yes confirm",
+        "yes confirm and save",
         "yeah",
         "yep",
         "confirm",
         "confirmed",
+        "confirm it",
+        "confirm and save",
         "yes go ahead",
         "ok go ahead",
         "okay go ahead",
         "go ahead",
+        "go ahead please",
+        "go ahead and save",
         "please go ahead",
         "sure",
+        "sure go ahead",
+        "sure save it",
+        "sounds good save it",
         "create the tasks",
         "create tasks",
         "create them",
+        "create it",
         "save",
         "save it",
+        "save it please",
         "save them",
         "do it",
         "ok confirm",
         "okay confirm",
         "ok save",
         "okay save",
-        "yes save",
-        "yes save it",
-        "yes save them",
-        "yes confirm",
+        "ok ha",
+        "ok haan",
+        "okay haan",
+        "ok yes",
+        "okay yes",
         "haan",
+        "haan please",
         "han",
         "ha",
+        "haa",
+        "haaa",
         "haanji",
         "hanji",
         "ji haan",
         "ji han",
         "haan ji",
+        "ha ji",
+        "haji",
         "haan confirm hai",
         "han confirm hai",
         "confirm hai",
         "haan kar do",
         "haan kardo",
         "han kar do",
+        "ha kar do",
+        "ha kardo",
         "kar do",
         "kardo",
+        "kar do please",
+        "kar dijiye",
+        "haan kar dijiye",
         "bana do",
         "banado",
         "haan bana do",
+        "ha bana do",
         "save kar do",
         "save kardo",
+        "save karo",
         "haan save kar do",
         "theek hai kar do",
         "thik hai kar do",
@@ -92,19 +125,46 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "haan thik hai",
         "theek hai",
         "thik hai",
+        "bilkul",
+        "bilkul kar do",
+        "haan bilkul",
         "हां",
+        "हा",
         "जी हां",
         "हां जी",
+        "हा जी",
         "हांजी",
+        "हाजी",
+        "जी बिल्कुल",
+        "जी हां बिल्कुल",
+        "हां बिल्कुल",
+        "बिल्कुल",
+        "बिल्कुल कर दो",
         "हां कन्फर्म है",
         "कन्फर्म है",
+        "कन्फर्म कर दो",
+        "हां कन्फर्म कर दो",
         "कर दो",
+        "जी कर दो",
+        "जी हां कर दो",
+        "हा कर दो",
+        "कर दो प्लीज",
+        "कर दीजिए",
+        "हां कर दीजिए",
         "बना दो",
+        "हा बना दो",
+        "बना दीजिए",
         "सेव कर दो",
+        "जी सेव कर दो",
+        "सेव कर दो प्लीज",
+        "सेव करो",
+        "हां सेव करो",
+        "सेव कीजिए",
         "ठीक है कर दो",
         "ठीक है बना दो",
         "हां कर दो",
         "हां बना दो",
+        "हां प्लीज",
     }
 )
 
@@ -127,6 +187,9 @@ CANCEL_PHRASES: frozenset[str] = frozenset(
         "नहीं",
         "मत करो",
         "कैंसल कर दो",
+        "कैंसल कीजिए",
+        "नहीं कैंसल कर दो",
+        "रुकिए",
     }
 )
 
@@ -183,7 +246,16 @@ def match_confirmation_intent(
     if not utterance or "?" in utterance:
         return "none"
 
-    cleaned = re.sub(r"[.,!?;:\"'`।]+", " ", utterance.strip().lower())
+    normalized_unicode = (
+        unicodedata.normalize("NFC", utterance.strip().lower())
+        .replace("\u0901", "\u0902")
+        .replace("\u0900", "\u0902")
+        .replace("\u200b", "")
+        .replace("\u200c", "")
+        .replace("\u200d", "")
+        .replace("\ufeff", "")
+    )
+    cleaned = re.sub(r"[.,!?;:\"'`।]+", " ", normalized_unicode)
     normalized = re.sub(r"\s+", " ", cleaned).strip()
     if not normalized:
         return "none"
@@ -201,8 +273,12 @@ def match_confirmation_intent(
     if normalized in CONFIRM_PHRASES:
         return "confirm"
 
-    # Strip polite filler words ("ok", "okay", "please", "ji", "haan") and re-check exact match
-    stripped_words = [w for w in words if w not in {"ok", "okay", "please", "bhai", "relay"}]
+    # Strip polite filler words and re-check exact match
+    stripped_words = [
+        w
+        for w in words
+        if w not in {"ok", "okay", "please", "pls", "bhai", "relay", "ji", "जी"}
+    ]
     stripped = " ".join(stripped_words)
     if stripped in CANCEL_PHRASES:
         return "cancel"
@@ -225,6 +301,7 @@ class SessionToolContext:
     last_confirmed_proposal_id: str | None = None
     last_confirmed_turn_seq: int | None = None
     assistant_speaking: bool = False
+    realtime_audio_active: bool = False
     pending_speech_confirm_notes: dict[str, str] = field(default_factory=dict)
 
     def mark_user_activity(self, text: str | None = None) -> None:
@@ -324,9 +401,9 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="create_tasks",
             description=(
-                "Validate and stage one or more proposed operational handover tasks as a pending "
-                "proposal (does NOT save to SQLite yet). Always call this FIRST before asking the "
-                "user to confirm creating the tasks so Confirm/Cancel buttons appear."
+                "Validate and immediately stage one or more proposed operational handover tasks "
+                "as a pending proposal (does NOT save to SQLite yet). Always call this FIRST "
+                "without asking permission to propose, so confirmation controls appear immediately."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,

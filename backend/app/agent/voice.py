@@ -38,9 +38,11 @@ logger = logging.getLogger("shiftrelay.voice")
 
 SYSTEM_PROMPT_PATH = Path(__file__).resolve().with_name("system_prompt.txt")
 INPUT_AUDIO_MIME = "audio/pcm;rate=16000"
-SPEECH_RMS_THRESHOLD = 300.0
+SPEECH_RMS_THRESHOLD = 220.0
 SPEECH_BARGE_IN_RMS_THRESHOLD = 1600.0
-SPEECH_CHUNKS_FOR_TURN = 2
+SPEECH_CHUNKS_FOR_TURN = 1
+SPEECH_BARGE_IN_CHUNKS_FOR_TURN = 2
+MAX_PROVIDER_RECONNECTS = 1
 
 
 @dataclass
@@ -51,6 +53,7 @@ class ActiveVoiceConnection:
     live_session: Any
     tool_ctx: SessionToolContext
     tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    provider_write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 ACTIVE_VOICE_SESSIONS: dict[str, ActiveVoiceConnection] = {}
@@ -66,6 +69,7 @@ def build_session_instruction(
     settings: Settings,
     *,
     tools_enabled: bool = True,
+    recovery_context: str | None = None,
 ) -> str:
     """Combine Relay's core prompt with runtime shift context and tool rules."""
     base_prompt = load_system_prompt()
@@ -104,13 +108,13 @@ def build_session_instruction(
         lines.extend(
             [
                 "Execution Rules:",
-                "- Speak only in short plain conversational sentences matching the user's language (English, Hindi, or Hinglish), with no markdown or lists.",
+                "- Speak only in short plain conversational sentences with no markdown or lists, strictly following the Language Adaptation Rules (English for English, natural conversational Hindi for Hindi, Hinglish for mixed Hindi-English, and immediate switching if requested).",
                 "- Fill title, description, priority, and priority_reason directly from what the user already stated; only ask for missing location, asset, problem, or ambiguous time.",
                 f"- Resolve relative deadlines using {local_now.strftime('%Y-%m-%d')} and offset {iso_offset_formatted}; clarify ambiguous times before proposing.",
                 "- Always query list_tasks or get_last_handover for task or handover questions.",
-                "- Stage proposals via create_tasks, update_task, or generate_handover BEFORE asking for confirmation; ask once.",
-                "- When confirmed ('Yes', 'Confirm', 'Haan', 'Haan, confirm hai', 'Kar do', 'Bana do'), call confirm_pending_action once or report the exact committed IDs.",
-                "- When user corrects details before confirmation, call the proposal tool again with updated values.",
+                "- Never ask permission to propose a task or update. Immediately call create_tasks (separate item per affected equipment/asset), update_task, or generate_handover to stage the pending proposal FIRST, then say you have prepared/staged it (never say already created) and ask once for confirmation to save.",
+                "- Treat concise affirmative confirmations in the active language (including English, Hindi, or Hinglish confirmations) for a staged proposal as authorization and call confirm_pending_action once.",
+                "- When the user corrects details before confirmation, call the proposal tool again with updated values.",
                 "- Never invent task or handover IDs.",
             ]
         )
@@ -118,6 +122,9 @@ def build_session_instruction(
         lines.append(
             "- Important Runtime Boundary: Persistent database tools are disabled in this session."
         )
+
+    if recovery_context:
+        lines.extend(["", recovery_context])
 
     return "\n".join(lines)
 
@@ -128,13 +135,12 @@ def build_live_connect_config(
     *,
     tools: list[types.Tool] | None = None,
 ) -> types.LiveConnectConfig:
-    """Construct verified LiveConnectConfig for low-latency Gemini Live audio and tools."""
+    """Construct verified LiveConnectConfig for Gemini Live native audio and tools."""
     resolved_tools = get_gemini_tool_declarations() if tools is None else tools
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=instruction,
         tools=resolved_tools,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -145,13 +151,10 @@ def build_live_connect_config(
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
         realtime_input_config=types.RealtimeInputConfig(
-            activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
             automatic_activity_detection=types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
-                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                prefix_padding_ms=160,
-                silence_duration_ms=450,
             ),
+            activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
     )
 
@@ -277,11 +280,29 @@ async def _send_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
     await websocket.send_text(json.dumps(payload))
 
 
+async def _send_provider_note(
+    live_session: Any,
+    tool_ctx: SessionToolContext,
+    provider_write_lock: asyncio.Lock,
+    note: str,
+) -> None:
+    """Send a backend state update using the active channel without interleaving protocols."""
+    async with provider_write_lock:
+        if tool_ctx.realtime_audio_active:
+            await live_session.send_realtime_input(text=note)
+        else:
+            await live_session.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part(text=note)]),
+                turn_complete=True,
+            )
+
+
 async def _execute_confirmation_from_utterance(
     websocket: WebSocket,
     live_session: Any,
     tool_ctx: SessionToolContext,
     tool_lock: asyncio.Lock,
+    provider_write_lock: asyncio.Lock,
     utterance: str,
     *,
     from_speech: bool,
@@ -299,6 +320,13 @@ async def _execute_confirmation_from_utterance(
         if pending is None or not tool_ctx.can_spoken_confirm(pending.proposal_id):
             return False
 
+        logger.info(
+            "confirmation_received session_id=%s proposal_id=%s intent=%s source=%s",
+            tool_ctx.session.id,
+            pending.proposal_id,
+            intent,
+            "speech" if from_speech else "text",
+        )
         await _send_json(
             websocket,
             {"type": "proposal_executing", "proposal_id": pending.proposal_id},
@@ -321,7 +349,11 @@ async def _execute_confirmation_from_utterance(
                     session_id=tool_ctx.session.id,
                 )
         except Exception as exc:
-            logger.exception("Voice confirmation execution failed for %s", pending.proposal_id)
+            logger.exception(
+                "confirmation_failed session_id=%s proposal_id=%s",
+                tool_ctx.session.id,
+                pending.proposal_id,
+            )
             await _send_json(
                 websocket,
                 {
@@ -340,6 +372,13 @@ async def _execute_confirmation_from_utterance(
             )
             return True
 
+        logger.info(
+            "confirmation_executed session_id=%s proposal_id=%s db_status=%s already_processed=%s",
+            tool_ctx.session.id,
+            decision.proposal_id,
+            decision.confirmation_status.value,
+            decision.already_processed,
+        )
         await _send_json(
             websocket,
             {"type": "proposal_resolved", "decision": decision.model_dump(mode="json")},
@@ -357,18 +396,20 @@ async def _execute_confirmation_from_utterance(
                 else "cancelled"
             )
             note = (
-                f"[Backend Confirmation Executed] User confirmed via speech ('{utterance}'). "
-                f"Proposal {decision.proposal_id} is now {status_word}: {decision.message}."
+                f"[Backend Confirmation Executed] Proposal {decision.proposal_id} is now "
+                f"{status_word}: {decision.message}."
             )
             if decision.result:
                 note += f" Committed database result: {json.dumps(decision.result)}"
-            note += " Report the exact committed outcome concisely and do not ask for confirmation again."
+            note += (
+                " Report the exact committed outcome concisely in the user's current conversational language "
+                "and do not ask for confirmation again."
+            )
             if from_speech:
                 tool_ctx.pending_speech_confirm_notes[pending.proposal_id] = note
             else:
-                await live_session.send_client_content(
-                    turns=types.Content(role="user", parts=[types.Part(text=note)]),
-                    turn_complete=True,
+                await _send_provider_note(
+                    live_session, tool_ctx, provider_write_lock, note
                 )
         except Exception:
             logger.debug("Unable to send backend confirmation update to Gemini Live.")
@@ -388,7 +429,10 @@ async def notify_ui_proposal_decision(decision: ProposalDecisionResponse) -> Non
             {"type": "proposal_resolved", "decision": decision.model_dump(mode="json")},
         )
         if decision.confirmation_status == ProposalStatus.CONFIRMED:
+            active.tool_ctx.record_confirmed(decision.proposal_id)
             await _send_json(active.websocket, {"type": "status", "state": "action_completed"})
+        else:
+            await _send_json(active.websocket, {"type": "status", "state": "listening"})
     except Exception:
         logger.debug("WebSocket unavailable while broadcasting UI proposal decision.")
 
@@ -404,9 +448,9 @@ async def notify_ui_proposal_decision(decision: ProposalDecisionResponse) -> Non
         )
         if decision.result:
             note += f" Actual committed data: {json.dumps(decision.result)}"
-        await active.live_session.send_client_content(
-            turns=types.Content(role="user", parts=[types.Part(text=note)]),
-            turn_complete=True,
+        note += " Acknowledge the committed action concisely in the user's current conversational language."
+        await _send_provider_note(
+            active.live_session, active.tool_ctx, active.provider_write_lock, note
         )
     except Exception:
         logger.debug("Unable to notify live Gemini session about UI proposal decision.")
@@ -417,39 +461,59 @@ async def _forward_client_messages(
     live_session: Any,
     tool_ctx: SessionToolContext,
     tool_lock: asyncio.Lock,
-    stop_event: asyncio.Event,
+    provider_write_lock: asyncio.Lock,
+    audio_send_allowed: asyncio.Event,
+    attempt_stop_event: asyncio.Event,
+    client_closed_event: asyncio.Event,
 ) -> None:
     """Forward browser microphone PCM chunks and control events to Gemini Live."""
     speech_burst_chunks = 0
     speech_turn_counted = False
 
     try:
-        while not stop_event.is_set():
+        while not attempt_stop_event.is_set() and not client_closed_event.is_set():
             message = await websocket.receive()
             msg_type = message.get("type")
             if msg_type == "websocket.disconnect":
-                stop_event.set()
+                client_closed_event.set()
+                attempt_stop_event.set()
+                break
+
+            if attempt_stop_event.is_set() or client_closed_event.is_set():
                 break
 
             audio_bytes = message.get("bytes")
             if audio_bytes:
+                tool_ctx.realtime_audio_active = True
+                if not audio_send_allowed.is_set():
+                    continue
                 threshold = (
                     SPEECH_BARGE_IN_RMS_THRESHOLD
                     if tool_ctx.assistant_speaking
                     else SPEECH_RMS_THRESHOLD
                 )
+                required_chunks = (
+                    SPEECH_BARGE_IN_CHUNKS_FOR_TURN
+                    if tool_ctx.assistant_speaking
+                    else SPEECH_CHUNKS_FOR_TURN
+                )
                 if _pcm16_rms(audio_bytes) >= threshold:
                     speech_burst_chunks += 1
-                    if not speech_turn_counted and speech_burst_chunks >= SPEECH_CHUNKS_FOR_TURN:
+                    if not speech_turn_counted and speech_burst_chunks >= required_chunks:
                         tool_ctx.mark_user_activity()
                         speech_turn_counted = True
                 else:
                     speech_burst_chunks = 0
                     speech_turn_counted = False
 
-                await live_session.send_realtime_input(
-                    audio=types.Blob(data=audio_bytes, mime_type=INPUT_AUDIO_MIME)
-                )
+                if attempt_stop_event.is_set() or not audio_send_allowed.is_set():
+                    continue
+                async with provider_write_lock:
+                    if attempt_stop_event.is_set() or not audio_send_allowed.is_set():
+                        continue
+                    await live_session.send_realtime_input(
+                        audio=types.Blob(data=audio_bytes, mime_type=INPUT_AUDIO_MIME)
+                    )
                 continue
 
             raw_text = message.get("text")
@@ -475,6 +539,11 @@ async def _forward_client_messages(
                 if not text:
                     continue
                 tool_ctx.mark_user_activity(text)
+                logger.info(
+                    "user_turn_complete session_id=%s turn_seq=%s source=text",
+                    tool_ctx.session.id,
+                    tool_ctx.user_turn_seq,
+                )
                 await _send_json(
                     websocket,
                     {
@@ -489,25 +558,32 @@ async def _forward_client_messages(
                     live_session,
                     tool_ctx,
                     tool_lock,
+                    provider_write_lock,
                     text,
                     from_speech=False,
                 )
                 if handled:
                     continue
                 await _send_json(websocket, {"type": "status", "state": "processing"})
-                await live_session.send_client_content(
-                    turns=types.Content(role="user", parts=[types.Part(text=text)]),
-                    turn_complete=True,
+                await _send_provider_note(
+                    live_session, tool_ctx, provider_write_lock, text
                 )
             elif event_type == "audio_stream_end":
                 speech_burst_chunks = 0
                 speech_turn_counted = False
-                await live_session.send_realtime_input(audio_stream_end=True)
+                tool_ctx.realtime_audio_active = False
+                async with provider_write_lock:
+                    if not attempt_stop_event.is_set():
+                        await live_session.send_realtime_input(audio_stream_end=True)
             elif event_type == "end_session":
-                stop_event.set()
+                client_closed_event.set()
+                attempt_stop_event.set()
                 break
     except WebSocketDisconnect:
-        stop_event.set()
+        client_closed_event.set()
+        attempt_stop_event.set()
+    finally:
+        attempt_stop_event.set()
 
 
 def _append_transcription_chunk(current: str, incoming: str) -> str:
@@ -524,231 +600,295 @@ async def _forward_provider_messages(
     live_session: Any,
     tool_ctx: SessionToolContext,
     tool_lock: asyncio.Lock,
-    stop_event: asyncio.Event,
+    provider_write_lock: asyncio.Lock,
+    audio_send_allowed: asyncio.Event,
+    attempt_stop_event: asyncio.Event,
 ) -> None:
     """Stream Gemini Live audio, transcripts, and tool calls back to the browser."""
     is_speaking = False
     tx_turn_marked = False
+    user_tx_finalized = False
     user_utterance_buf = ""
 
-    while not stop_event.is_set():
-        received_any = False
-        async for message in live_session.receive():
-            received_any = True
-            if stop_event.is_set():
-                break
+    try:
+        while not attempt_stop_event.is_set():
+            received_any = False
+            async for message in live_session.receive():
+                received_any = True
+                if attempt_stop_event.is_set():
+                    break
 
-            tool_call = getattr(message, "tool_call", None)
-            if tool_call and getattr(tool_call, "function_calls", None):
-                t_tool_start = time.perf_counter()
-                function_responses: list[types.FunctionResponse] = []
-                for func_call in tool_call.function_calls:
-                    fn_name = str(getattr(func_call, "name", "") or "")
-                    fn_args = dict(getattr(func_call, "args", None) or {})
-                    call_id = getattr(func_call, "id", None)
-
-                    await _send_json(
-                        websocket,
-                        {"type": "status", "state": "processing"},
-                    )
-                    async with tool_lock:
-                        response_payload, ws_events = await asyncio.to_thread(
-                            dispatch_tool_call, fn_name, fn_args, tool_ctx
-                        )
-                    for evt in ws_events:
-                        await _send_json(websocket, evt)
-
-                    logger.info(
-                        "Executed tool %s (session_id=%s) in %.1fms",
-                        fn_name,
-                        tool_ctx.session.id,
-                        (time.perf_counter() - t_tool_start) * 1000,
-                    )
-
-                    function_responses.append(
-                        types.FunctionResponse(
-                            id=call_id,
-                            name=fn_name,
-                            response=response_payload,
-                        )
-                    )
-
-                await live_session.send_tool_response(
-                    function_responses=function_responses
-                )
-                tx_turn_marked = False
-                user_utterance_buf = ""
-                continue
-
-            cancellation = getattr(message, "tool_call_cancellation", None)
-            if cancellation and getattr(cancellation, "ids", None):
-                logger.info("Gemini cancelled tool calls: %s", cancellation.ids)
-
-            server_content = getattr(message, "server_content", None)
-            if server_content is not None:
-                interim = getattr(server_content, "interim_input_transcription", None)
-                if interim and getattr(interim, "text", None):
-                    user_utterance_buf = _append_transcription_chunk(
-                        user_utterance_buf, interim.text
-                    )
-                    if not tx_turn_marked:
-                        tool_ctx.mark_user_activity(user_utterance_buf)
-                        tx_turn_marked = True
-                    else:
-                        tool_ctx.last_user_text = user_utterance_buf.strip().lower()
-                    await _send_json(
-                        websocket,
-                        {
-                            "type": "transcript",
-                            "speaker": "user",
-                            "text": interim.text,
-                            "is_final": False,
-                        },
-                    )
-
-                input_tx = getattr(server_content, "input_transcription", None)
-                if input_tx and getattr(input_tx, "text", None):
-                    user_utterance_buf = _append_transcription_chunk(
-                        user_utterance_buf, input_tx.text
-                    )
-                    if not tx_turn_marked:
-                        tool_ctx.mark_user_activity(user_utterance_buf)
-                        tx_turn_marked = True
-                    else:
-                        tool_ctx.last_user_text = user_utterance_buf.strip().lower()
-                    finished = bool(getattr(input_tx, "finished", False))
-                    await _send_json(
-                        websocket,
-                        {
-                            "type": "transcript",
-                            "speaker": "user",
-                            "text": input_tx.text,
-                            "is_final": finished,
-                        },
-                    )
-                    if finished:
-                        utterance_to_check = user_utterance_buf
-                        user_utterance_buf = ""
-                        tx_turn_marked = False
-                        await _execute_confirmation_from_utterance(
+                tool_call = getattr(message, "tool_call", None)
+                if tool_call and getattr(tool_call, "function_calls", None):
+                    if user_utterance_buf.strip() and not user_tx_finalized:
+                        user_tx_finalized = True
+                        await _send_json(
                             websocket,
-                            live_session,
-                            tool_ctx,
-                            tool_lock,
-                            utterance_to_check,
-                            from_speech=True,
+                            {"type": "transcript_finalize", "speaker": "user"},
                         )
+                    t_tool_start = time.perf_counter()
+                    audio_send_allowed.clear()
+                    function_responses: list[types.FunctionResponse] = []
+                    try:
+                        for func_call in tool_call.function_calls:
+                            fn_name = str(getattr(func_call, "name", "") or "")
+                            fn_args = dict(getattr(func_call, "args", None) or {})
+                            call_id = getattr(func_call, "id", None)
 
-                output_tx = getattr(server_content, "output_transcription", None)
-                if output_tx and getattr(output_tx, "text", None):
-                    await _send_json(
-                        websocket,
-                        {
-                            "type": "transcript",
-                            "speaker": "assistant",
-                            "text": output_tx.text,
-                            "is_final": bool(getattr(output_tx, "finished", False)),
-                        },
-                    )
+                            logger.info(
+                                "tool_call_received session_id=%s tool=%s call_id=%s",
+                                tool_ctx.session.id,
+                                fn_name,
+                                call_id,
+                            )
+                            await _send_json(
+                                websocket,
+                                {"type": "status", "state": "processing"},
+                            )
+                            async with tool_lock:
+                                response_payload, ws_events = await asyncio.to_thread(
+                                    dispatch_tool_call, fn_name, fn_args, tool_ctx
+                                )
+                            for evt in ws_events:
+                                if evt.get("type") == "proposal_created":
+                                    prop = evt.get("proposal", {})
+                                    logger.info(
+                                        "proposal_created session_id=%s proposal_id=%s action=%s",
+                                        tool_ctx.session.id,
+                                        prop.get("proposal_id"),
+                                        prop.get("action_type"),
+                                    )
+                                await _send_json(websocket, evt)
 
-                if getattr(server_content, "interrupted", False):
-                    is_speaking = False
-                    tool_ctx.assistant_speaking = False
+                            logger.info(
+                                "tool_executed session_id=%s tool=%s elapsed_ms=%.1f",
+                                tool_ctx.session.id,
+                                fn_name,
+                                (time.perf_counter() - t_tool_start) * 1000,
+                            )
+
+                            function_responses.append(
+                                types.FunctionResponse(
+                                    id=call_id,
+                                    name=fn_name,
+                                    response=response_payload,
+                                )
+                            )
+
+                        async with provider_write_lock:
+                            if not attempt_stop_event.is_set():
+                                await live_session.send_tool_response(
+                                    function_responses=function_responses
+                                )
+                    finally:
+                        audio_send_allowed.set()
+
                     tx_turn_marked = False
+                    user_tx_finalized = False
                     user_utterance_buf = ""
-                    await _send_json(websocket, {"type": "interrupted"})
-                    pending_after_interrupt = await asyncio.to_thread(
-                        get_latest_pending_action_for_session,
-                        tool_ctx.settings.sqlite_path,
-                        tool_ctx.session.id,
-                    )
-                    await _send_json(
-                        websocket,
-                        {
-                            "type": "status",
-                            "state": (
-                                "awaiting_confirmation"
-                                if pending_after_interrupt is not None
-                                else "listening"
-                            ),
-                        },
-                    )
                     continue
 
-                model_turn = getattr(server_content, "model_turn", None)
-                if model_turn and getattr(model_turn, "parts", None):
-                    for part in model_turn.parts:
-                        inline_data = getattr(part, "inline_data", None)
-                        mime_type = (getattr(inline_data, "mime_type", "") or "").lower()
-                        audio_data = getattr(inline_data, "data", None)
-                        if inline_data and audio_data and "audio/pcm" in mime_type:
-                            if not is_speaking:
-                                is_speaking = True
-                                tool_ctx.assistant_speaking = True
-                                await _send_json(
-                                    websocket, {"type": "status", "state": "speaking"}
-                                )
-                            await websocket.send_bytes(bytes(audio_data))
-
-                if getattr(server_content, "turn_complete", False):
-                    is_speaking = False
-                    tool_ctx.assistant_speaking = False
-                    tx_turn_marked = False
-                    pending_utterance = user_utterance_buf
-                    user_utterance_buf = ""
-                    if pending_utterance.strip():
-                        await _execute_confirmation_from_utterance(
-                            websocket,
-                            live_session,
-                            tool_ctx,
-                            tool_lock,
-                            pending_utterance,
-                            from_speech=True,
-                        )
-                    pending_after_turn = await asyncio.to_thread(
-                        get_latest_pending_action_for_session,
-                        tool_ctx.settings.sqlite_path,
+                cancellation = getattr(message, "tool_call_cancellation", None)
+                if cancellation and getattr(cancellation, "ids", None):
+                    logger.info(
+                        "tool_call_cancelled session_id=%s ids=%s",
                         tool_ctx.session.id,
+                        cancellation.ids,
                     )
-                    await _send_json(websocket, {"type": "turn_complete"})
+
+                server_content = getattr(message, "server_content", None)
+                if server_content is not None:
+                    interim = getattr(server_content, "interim_input_transcription", None)
+                    if interim and getattr(interim, "text", None):
+                        user_utterance_buf = _append_transcription_chunk(
+                            user_utterance_buf, interim.text
+                        )
+                        if not tx_turn_marked:
+                            tool_ctx.mark_user_activity(user_utterance_buf)
+                            tx_turn_marked = True
+                        else:
+                            tool_ctx.last_user_text = user_utterance_buf.strip().lower()
+                        await _send_json(
+                            websocket,
+                            {
+                                "type": "transcript",
+                                "speaker": "user",
+                                "text": interim.text,
+                                "is_final": False,
+                            },
+                        )
+
+                    input_tx = getattr(server_content, "input_transcription", None)
+                    if input_tx and getattr(input_tx, "text", None):
+                        user_utterance_buf = _append_transcription_chunk(
+                            user_utterance_buf, input_tx.text
+                        )
+                        user_tx_finalized = False
+                        if not tx_turn_marked:
+                            tool_ctx.mark_user_activity(user_utterance_buf)
+                            tx_turn_marked = True
+                        else:
+                            tool_ctx.last_user_text = user_utterance_buf.strip().lower()
+                        finished = bool(getattr(input_tx, "finished", False))
+                        await _send_json(
+                            websocket,
+                            {
+                                "type": "transcript",
+                                "speaker": "user",
+                                "text": input_tx.text,
+                                "is_final": finished,
+                            },
+                        )
+                        if finished:
+                            utterance_to_check = user_utterance_buf
+                            user_utterance_buf = ""
+                            tx_turn_marked = False
+                            user_tx_finalized = True
+                            logger.info(
+                                "user_turn_complete session_id=%s turn_seq=%s source=speech tx_len=%s",
+                                tool_ctx.session.id,
+                                tool_ctx.user_turn_seq,
+                                len(utterance_to_check),
+                            )
+                            await _execute_confirmation_from_utterance(
+                                websocket,
+                                live_session,
+                                tool_ctx,
+                                tool_lock,
+                                provider_write_lock,
+                                utterance_to_check,
+                                from_speech=True,
+                            )
+
+                    output_tx = getattr(server_content, "output_transcription", None)
+                    if output_tx and getattr(output_tx, "text", None):
+                        if user_utterance_buf.strip() and not user_tx_finalized:
+                            user_tx_finalized = True
+                            await _send_json(
+                                websocket,
+                                {"type": "transcript_finalize", "speaker": "user"},
+                            )
+                        await _send_json(
+                            websocket,
+                            {
+                                "type": "transcript",
+                                "speaker": "assistant",
+                                "text": output_tx.text,
+                                "is_final": bool(getattr(output_tx, "finished", False)),
+                            },
+                        )
+
+                    if getattr(server_content, "interrupted", False):
+                        is_speaking = False
+                        tool_ctx.assistant_speaking = False
+                        tx_turn_marked = False
+                        user_tx_finalized = False
+                        user_utterance_buf = ""
+                        await _send_json(websocket, {"type": "interrupted"})
+                        pending_after_interrupt = await asyncio.to_thread(
+                            get_latest_pending_action_for_session,
+                            tool_ctx.settings.sqlite_path,
+                            tool_ctx.session.id,
+                        )
+                        await _send_json(
+                            websocket,
+                            {
+                                "type": "status",
+                                "state": (
+                                    "awaiting_confirmation"
+                                    if pending_after_interrupt is not None
+                                    else "listening"
+                                ),
+                            },
+                        )
+                        continue
+
+                    model_turn = getattr(server_content, "model_turn", None)
+                    if model_turn and getattr(model_turn, "parts", None):
+                        for part in model_turn.parts:
+                            inline_data = getattr(part, "inline_data", None)
+                            mime_type = (getattr(inline_data, "mime_type", "") or "").lower()
+                            audio_data = getattr(inline_data, "data", None)
+                            if inline_data and audio_data and "audio/pcm" in mime_type:
+                                if not is_speaking:
+                                    is_speaking = True
+                                    tool_ctx.assistant_speaking = True
+                                    await _send_json(
+                                        websocket, {"type": "status", "state": "speaking"}
+                                    )
+                                await websocket.send_bytes(bytes(audio_data))
+
+                    if getattr(server_content, "turn_complete", False):
+                        is_speaking = False
+                        tool_ctx.assistant_speaking = False
+                        tx_turn_marked = False
+                        pending_utterance = user_utterance_buf
+                        user_utterance_buf = ""
+                        if pending_utterance.strip() and not user_tx_finalized:
+                            await _send_json(
+                                websocket,
+                                {"type": "transcript_finalize", "speaker": "user"},
+                            )
+                        user_tx_finalized = False
+                        if pending_utterance.strip():
+                            logger.info(
+                                "user_turn_complete session_id=%s turn_seq=%s source=speech tx_len=%s finalized_at=turn_complete",
+                                tool_ctx.session.id,
+                                tool_ctx.user_turn_seq,
+                                len(pending_utterance),
+                            )
+                            await _execute_confirmation_from_utterance(
+                                websocket,
+                                live_session,
+                                tool_ctx,
+                                tool_lock,
+                                provider_write_lock,
+                                pending_utterance,
+                                from_speech=True,
+                            )
+                        pending_after_turn = await asyncio.to_thread(
+                            get_latest_pending_action_for_session,
+                            tool_ctx.settings.sqlite_path,
+                            tool_ctx.session.id,
+                        )
+                        await _send_json(websocket, {"type": "turn_complete"})
+                        await _send_json(
+                            websocket,
+                            {
+                                "type": "status",
+                                "state": (
+                                    "awaiting_confirmation"
+                                    if pending_after_turn is not None
+                                    else "listening"
+                                ),
+                            },
+                        )
+                        if tool_ctx.pending_speech_confirm_notes:
+                            notes = "\n".join(tool_ctx.pending_speech_confirm_notes.values())
+                            tool_ctx.pending_speech_confirm_notes.clear()
+                            try:
+                                await _send_provider_note(
+                                    live_session, tool_ctx, provider_write_lock, notes
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "Unable to send deferred speech confirmation note to Gemini Live."
+                                )
+
+                if getattr(message, "go_away", None) is not None:
                     await _send_json(
                         websocket,
                         {
-                            "type": "status",
-                            "state": (
-                                "awaiting_confirmation"
-                                if pending_after_turn is not None
-                                else "listening"
-                            ),
+                            "type": "warning",
+                            "message": "Voice session approaching provider timeout.",
                         },
                     )
-                    if tool_ctx.pending_speech_confirm_notes:
-                        notes = list(tool_ctx.pending_speech_confirm_notes.values())
-                        tool_ctx.pending_speech_confirm_notes.clear()
-                        try:
-                            await live_session.send_client_content(
-                                turns=types.Content(
-                                    role="user",
-                                    parts=[types.Part(text="\n".join(notes))],
-                                ),
-                                turn_complete=True,
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Unable to send deferred speech confirmation note to Gemini Live."
-                            )
 
-            if getattr(message, "go_away", None) is not None:
-                await _send_json(
-                    websocket,
-                    {
-                        "type": "warning",
-                        "message": "Voice session approaching provider timeout.",
-                    },
-                )
-
-        if not received_any:
-            break
+            if not received_any:
+                break
+    finally:
+        audio_send_allowed.set()
+        attempt_stop_event.set()
 
 
 LiveConnector = Callable[[Settings, types.LiveConnectConfig], Any]
@@ -801,59 +941,161 @@ async def handle_voice_websocket(
         await websocket.close(code=4401)
         return
 
-    instruction = build_session_instruction(session, settings, tools_enabled=True)
-    config = build_live_connect_config(settings, instruction)
     connector = live_connector or default_live_connector
     tool_ctx = SessionToolContext(session=session, settings=settings)
     tool_lock = asyncio.Lock()
-    stop_event = asyncio.Event()
+    provider_write_lock = asyncio.Lock()
+    client_closed_event = asyncio.Event()
+    reconnect_attempts = 0
+    connected_once = False
 
     try:
-        async with connector(settings, config) as live_session:
-            ACTIVE_VOICE_SESSIONS[session.id] = ActiveVoiceConnection(
-                websocket=websocket,
-                live_session=live_session,
-                tool_ctx=tool_ctx,
-                tool_lock=tool_lock,
+        while not client_closed_event.is_set():
+            recovery_context: str | None = None
+            pending_existing = await asyncio.to_thread(
+                get_latest_pending_action_for_session,
+                settings.sqlite_path,
+                session.id,
             )
+            if reconnect_attempts > 0:
+                if pending_existing is not None:
+                    recovery_context = (
+                        f"[Recovered Connection State] Existing pending proposal {pending_existing.proposal_id} "
+                        f"({pending_existing.action_type.value}) is already staged in SQLite awaiting user confirmation: "
+                        f"{json.dumps(pending_existing.validated_payload)}. Do not re-create it or replay prior confirmed writes."
+                    )
+                else:
+                    recovery_context = (
+                        "[Recovered Connection State] Connection recovered. Query list_tasks or "
+                        "get_last_handover if needed before speaking; do not replay prior writes."
+                    )
 
-            await _send_json(
-                websocket,
-                {
-                    "type": "status",
-                    "state": "listening",
-                    "session_id": session.id,
-                    "mode": session.mode.value,
-                    "model": settings.gemini_live_model,
-                },
+            instruction = build_session_instruction(
+                session,
+                settings,
+                tools_enabled=True,
+                recovery_context=recovery_context,
             )
+            config = build_live_connect_config(settings, instruction)
+            attempt_stop_event = asyncio.Event()
+            audio_send_allowed = asyncio.Event()
+            audio_send_allowed.set()
 
-            client_task = asyncio.create_task(
-                _forward_client_messages(
-                    websocket, live_session, tool_ctx, tool_lock, stop_event
+            async with connector(settings, config) as live_session:
+                connected_once = True
+                logger.info(
+                    "provider_connected session_id=%s model=%s attempt=%s",
+                    session.id,
+                    settings.gemini_live_model,
+                    reconnect_attempts,
                 )
-            )
-            provider_task = asyncio.create_task(
-                _forward_provider_messages(
-                    websocket, live_session, tool_ctx, tool_lock, stop_event
+                ACTIVE_VOICE_SESSIONS[session.id] = ActiveVoiceConnection(
+                    websocket=websocket,
+                    live_session=live_session,
+                    tool_ctx=tool_ctx,
+                    tool_lock=tool_lock,
+                    provider_write_lock=provider_write_lock,
                 )
-            )
 
-            done, pending = await asyncio.wait(
-                {client_task, provider_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            stop_event.set()
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+                if reconnect_attempts == 0:
+                    await _send_json(
+                        websocket,
+                        {
+                            "type": "status",
+                            "state": "listening",
+                            "session_id": session.id,
+                            "mode": session.mode.value,
+                            "model": settings.gemini_live_model,
+                        },
+                    )
+                else:
+                    await _send_json(
+                        websocket,
+                        {
+                            "type": "warning",
+                            "message": "Voice connection reconnected cleanly; pending actions preserved.",
+                        },
+                    )
+                    await _send_json(
+                        websocket,
+                        {
+                            "type": "status",
+                            "state": (
+                                "awaiting_confirmation"
+                                if pending_existing is not None
+                                else "listening"
+                            ),
+                        },
+                    )
 
-            for task in done:
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc is not None and not isinstance(exc, WebSocketDisconnect):
-                    raise exc
+                client_task = asyncio.create_task(
+                    _forward_client_messages(
+                        websocket,
+                        live_session,
+                        tool_ctx,
+                        tool_lock,
+                        provider_write_lock,
+                        audio_send_allowed,
+                        attempt_stop_event,
+                        client_closed_event,
+                    )
+                )
+                provider_task = asyncio.create_task(
+                    _forward_provider_messages(
+                        websocket,
+                        live_session,
+                        tool_ctx,
+                        tool_lock,
+                        provider_write_lock,
+                        audio_send_allowed,
+                        attempt_stop_event,
+                    )
+                )
+
+                done, pending = await asyncio.wait(
+                    {client_task, provider_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                attempt_stop_event.set()
+                audio_send_allowed.set()
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+                first_error: BaseException | None = None
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    task_exc = task.exception()
+                    if task_exc is not None:
+                        if first_error is None:
+                            first_error = task_exc
+
+            if client_closed_event.is_set() or isinstance(first_error, WebSocketDisconnect):
+                logger.info("provider_closed session_id=%s reason=client_closed", session.id)
+                break
+
+            if first_error is None:
+                logger.info("provider_closed session_id=%s reason=stream_ended", session.id)
+                break
+
+            err_code, _ = classify_provider_error(first_error)
+            logger.warning(
+                "provider_closed session_id=%s code=%s reconnect_attempts=%s",
+                session.id,
+                err_code,
+                reconnect_attempts,
+            )
+            if (
+                connected_once
+                and err_code == "provider_connection_error"
+                and reconnect_attempts < MAX_PROVIDER_RECONNECTS
+            ):
+                reconnect_attempts += 1
+                tool_ctx.assistant_speaking = False
+                continue
+
+            raise first_error
 
     except WebSocketDisconnect:
         logger.info("Voice client disconnected cleanly (session_id=%s)", session_id)

@@ -32,11 +32,11 @@ export function TopNav() {
   const pathname = usePathname();
 
   return (
-    <header className="sticky top-0 z-30 border-b border-[#2A2A2A] bg-[#0B0B0B]">
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+    <header className="sticky top-0 z-30 border-b border-[#242424] bg-[#080808]/95 backdrop-blur-xs">
+      <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
         <Link
           href="/"
-          className="flex shrink-0 items-center gap-2.5 text-sm font-semibold tracking-tight text-[#FFFFFF] transition-opacity hover:opacity-85"
+          className="flex shrink-0 items-center gap-2.5 text-sm font-semibold tracking-tight text-[#F5F5F5] transition-opacity hover:opacity-85"
         >
           <WaveformLogo />
           <span>ShiftRelay</span>
@@ -53,8 +53,8 @@ export function TopNav() {
                 href={item.href}
                 className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:text-[13px] ${
                   isActive
-                    ? "border border-[#383838] bg-[#1A1A1A] text-[#FFFFFF]"
-                    : "border border-transparent text-[#BDBDBD] hover:bg-[#161616] hover:text-[#FFFFFF]"
+                    ? "bg-[#181818] text-[#F5F5F5]"
+                    : "text-[#A1A1A1] hover:bg-[#111111] hover:text-[#F5F5F5]"
                 }`}
               >
                 {item.label}
