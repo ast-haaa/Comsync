@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_live_model: str = "gemini-2.5-flash-native-audio-preview-12-2025"
     gemini_api_version: str = "v1beta"
+    gemini_voice_name: str = "Kore"
     database_url: str = "sqlite:///./shiftrelay.db"
     app_timezone: str = "Asia/Kolkata"
     allowed_origins: str = "http://localhost:3000"

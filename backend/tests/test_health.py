@@ -23,7 +23,7 @@ def test_health_endpoint_initializes_sqlite_schema(tmp_path: Path, monkeypatch) 
         payload = response.json()
         assert payload["status"] == "ok"
         assert payload["service"] == "shiftrelay-backend"
-        assert payload["phase"] == "1-foundation"
+        assert payload["phase"] == "2-voice"
         assert payload["database"] == "connected"
         assert payload["schema_ready"] is True
         assert set(["tasks", "handovers", "sessions", "pending_actions"]).issubset(

@@ -4,13 +4,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
 
-from fastapi import FastAPI, status
+from fastapi import FastAPI, HTTPException, Query, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.voice import handle_voice_websocket, verify_live_models
 from app.config import get_settings
 from app.database import check_database_health, init_db
-from app.schemas import HealthResponse
+from app.schemas import HealthResponse, SessionCreate, SessionResponse
+from app.services import create_session, end_session
 
 settings = get_settings()
 
@@ -41,7 +43,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="ShiftRelay API",
     description="Voice-first operational handover agent backend.",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -67,7 +69,7 @@ def health_check() -> JSONResponse:
         payload = HealthResponse(
             status="error",
             service="shiftrelay-backend",
-            phase="1-foundation",
+            phase="2-voice",
             database="error",
             schema_ready=False,
             tables=[],
@@ -85,7 +87,7 @@ def health_check() -> JSONResponse:
     payload = HealthResponse(
         status="ok" if is_healthy else "degraded",
         service="shiftrelay-backend",
-        phase="1-foundation",
+        phase="2-voice",
         database="connected" if connected else "unavailable",
         schema_ready=schema_ready,
         tables=tables,
@@ -97,4 +99,57 @@ def health_check() -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_200_OK if is_healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload.model_dump(mode="json"),
+    )
+
+
+@app.get("/api/voice/status", tags=["voice"])
+def voice_status(verify: bool = Query(default=False)) -> dict:
+    """Inspect configured Gemini Live provider status and optionally verify live models."""
+    current_settings = get_settings()
+    if verify:
+        return verify_live_models(current_settings)
+    return {
+        "configured": current_settings.voice_provider_configured,
+        "verified": False,
+        "configured_model": current_settings.gemini_live_model,
+        "api_version": current_settings.gemini_api_version,
+        "voice_name": current_settings.gemini_voice_name,
+    }
+
+
+@app.post(
+    "/api/sessions",
+    response_model=SessionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["sessions"],
+)
+def start_session(payload: SessionCreate) -> SessionResponse:
+    """Create a new outgoing or incoming shift handover session."""
+    current_settings = get_settings()
+    return create_session(current_settings.sqlite_path, payload)
+
+
+@app.post("/api/sessions/{session_id}/end", response_model=SessionResponse, tags=["sessions"])
+def finish_session(session_id: str) -> SessionResponse:
+    """End an active shift handover session."""
+    current_settings = get_settings()
+    session = end_session(current_settings.sqlite_path, session_id)
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Session '{session_id}' not found.",
+        )
+    return session
+
+
+@app.websocket("/ws/voice/{session_id}")
+async def voice_websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
+    """Full-duplex WebSocket streaming PCM audio and transcripts for Relay."""
+    current_settings = get_settings()
+    live_connector = getattr(app.state, "live_connector", None)
+    await handle_voice_websocket(
+        websocket,
+        session_id,
+        current_settings,
+        live_connector=live_connector,
     )
