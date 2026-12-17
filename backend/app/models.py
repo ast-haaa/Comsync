@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     validated_payload TEXT NOT NULL,
     confirmation_status TEXT NOT NULL DEFAULT 'pending'
         CHECK (confirmation_status IN ('pending', 'confirmed', 'cancelled', 'failed')),
+    result_payload TEXT,
     created_at TEXT NOT NULL
 );
 

@@ -8,11 +8,39 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.agent.voice import handle_voice_websocket, verify_live_models
+from app.agent.voice import (
+    handle_voice_websocket,
+    notify_ui_proposal_decision,
+    verify_live_models,
+)
 from app.config import get_settings
 from app.database import check_database_health, init_db
-from app.schemas import HealthResponse, SessionCreate, SessionResponse
-from app.services import create_session, end_session
+from app.models import TaskPriority, TaskStatus
+from app.schemas import (
+    HandoverLatestResponse,
+    HandoverResponse,
+    HealthResponse,
+    ProposalDecisionResponse,
+    SessionCreate,
+    SessionResponse,
+    TaskResponse,
+    TaskUpdate,
+)
+from app.services import (
+    ConflictError,
+    NotFoundError,
+    ValidationDomainError,
+    cancel_pending_action,
+    confirm_pending_action,
+    create_session,
+    end_session,
+    get_handover,
+    get_latest_handover_with_live_tasks,
+    get_task,
+    list_handovers,
+    list_tasks,
+    update_task_record,
+)
 
 settings = get_settings()
 
@@ -43,7 +71,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="ShiftRelay API",
     description="Voice-first operational handover agent backend.",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -69,7 +97,7 @@ def health_check() -> JSONResponse:
         payload = HealthResponse(
             status="error",
             service="shiftrelay-backend",
-            phase="2-voice",
+            phase="3-tools",
             database="error",
             schema_ready=False,
             tables=[],
@@ -87,7 +115,7 @@ def health_check() -> JSONResponse:
     payload = HealthResponse(
         status="ok" if is_healthy else "degraded",
         service="shiftrelay-backend",
-        phase="2-voice",
+        phase="3-tools",
         database="connected" if connected else "unavailable",
         schema_ready=schema_ready,
         tables=tables,
@@ -142,9 +170,147 @@ def finish_session(session_id: str) -> SessionResponse:
     return session
 
 
+@app.get("/api/tasks", response_model=list[TaskResponse], tags=["tasks"])
+def get_tasks_list(
+    status_filter: TaskStatus | None = Query(default=None, alias="status"),
+    location: str | None = Query(default=None),
+    priority: TaskPriority | None = Query(default=None),
+    asset_identifier: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> list[TaskResponse]:
+    """List operational tasks with optional filters."""
+    current_settings = get_settings()
+    return list_tasks(
+        current_settings.sqlite_path,
+        status=status_filter,
+        location=location,
+        priority=priority,
+        asset_identifier=asset_identifier,
+        search_query=q,
+    )
+
+
+@app.get("/api/tasks/{task_id}", response_model=TaskResponse, tags=["tasks"])
+def get_task_detail(task_id: int) -> TaskResponse:
+    """Retrieve a single operational task by ID."""
+    current_settings = get_settings()
+    task = get_task(current_settings.sqlite_path, task_id)
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task #{task_id} not found.",
+        )
+    return task
+
+
+@app.patch("/api/tasks/{task_id}", response_model=TaskResponse, tags=["tasks"])
+def patch_task(task_id: int, payload: TaskUpdate) -> TaskResponse:
+    """Update an operational task manually using the shared validation logic."""
+    current_settings = get_settings()
+    try:
+        return update_task_record(current_settings.sqlite_path, task_id, payload)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValidationDomainError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception("Failed to update task #%s", task_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database failure while updating task.",
+        ) from exc
+
+
+@app.get("/api/handovers", response_model=list[HandoverResponse], tags=["handovers"])
+def get_handovers_list() -> list[HandoverResponse]:
+    """List saved historical handover snapshots newest-first."""
+    current_settings = get_settings()
+    return list_handovers(current_settings.sqlite_path)
+
+
+@app.get(
+    "/api/handovers/latest",
+    response_model=HandoverLatestResponse,
+    tags=["handovers"],
+)
+def get_latest_handover() -> HandoverLatestResponse:
+    """Retrieve the latest handover snapshot paired with live database task states."""
+    current_settings = get_settings()
+    return get_latest_handover_with_live_tasks(current_settings.sqlite_path)
+
+
+@app.get("/api/handovers/{handover_id}", response_model=HandoverResponse, tags=["handovers"])
+def get_handover_detail(handover_id: int) -> HandoverResponse:
+    """Retrieve a specific handover snapshot by ID."""
+    current_settings = get_settings()
+    handover = get_handover(current_settings.sqlite_path, handover_id)
+    if handover is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Handover #{handover_id} not found.",
+        )
+    return handover
+
+
+@app.post(
+    "/api/proposals/{proposal_id}/confirm",
+    response_model=ProposalDecisionResponse,
+    tags=["proposals"],
+)
+async def confirm_proposal_endpoint(proposal_id: str) -> ProposalDecisionResponse:
+    """Confirm and commit a pending proposal transactionally with idempotency."""
+    current_settings = get_settings()
+    try:
+        decision = confirm_pending_action(current_settings.sqlite_path, proposal_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValidationDomainError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception("Database write failed while confirming proposal %s", proposal_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database failure while committing proposal; no changes were saved.",
+        ) from exc
+
+    await notify_ui_proposal_decision(decision)
+    return decision
+
+
+@app.post(
+    "/api/proposals/{proposal_id}/cancel",
+    response_model=ProposalDecisionResponse,
+    tags=["proposals"],
+)
+async def cancel_proposal_endpoint(proposal_id: str) -> ProposalDecisionResponse:
+    """Cancel a pending proposal without modifying operational records."""
+    current_settings = get_settings()
+    try:
+        decision = cancel_pending_action(current_settings.sqlite_path, proposal_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed while cancelling proposal %s", proposal_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database failure while cancelling proposal.",
+        ) from exc
+
+    await notify_ui_proposal_decision(decision)
+    return decision
+
+
 @app.websocket("/ws/voice/{session_id}")
 async def voice_websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
-    """Full-duplex WebSocket streaming PCM audio and transcripts for Relay."""
+    """Full-duplex WebSocket streaming PCM audio, transcripts, and tool events."""
     current_settings = get_settings()
     live_connector = getattr(app.state, "live_connector", None)
     await handle_voice_websocket(

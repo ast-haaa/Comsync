@@ -4,7 +4,7 @@
 
 A voice-first operational handover agent (**Relay**) that turns spoken operational handovers into structured, persistent tasks and helps the next employee pick up where the previous shift left off.
 
-> **Current Status:** Phase 2 (Voice Agent Integration) — FastAPI + SQLite foundation, session API, Gemini Live API WebSocket bridge, browser 16 kHz PCM microphone capture / 24 kHz playback, and monochromatic testing console. Persistent task tools and full Tasks/Handovers views are scheduled for Phases 3–4.
+> **Current Status:** Phase 3 (Agent Tools & Persistent Handover) — Full tool execution (`create_tasks`, `list_tasks`, `update_task`, `generate_handover`, `get_last_handover`), backend confirmation gate, SQLite persistence across sessions, and REST endpoints. Phase 4 will refine the full all-black UI/UX for Tasks and Handovers.
 
 ## The Problem
 
@@ -20,7 +20,7 @@ flowchart TD
     C <-->|16kHz / 24kHz PCM & Events WS| D[FastAPI Backend]
     D <-->|BidiGenerateContent WS| E[Gemini Live API]
 
-    E -->|Function Calls Phase 3| F[Agent Tool Dispatcher]
+    E -->|Function Calls| F[Agent Tool Dispatcher]
     F --> G[Validation and Business Logic]
     G <--> H[(SQLite Database)]
 
@@ -36,14 +36,16 @@ flowchart TD
 - **Backend:** Python 3.12, FastAPI, Uvicorn, Pydantic v2, SQLite (`sqlite3`), Pytest
 - **Voice AI:** Google Gemini Live API (`google-genai==3.11.1`, `16 kHz` PCM input, `24 kHz` PCM output)
 
-## Implemented Functionality (Through Phase 2)
+## Agent Tools & Endpoints
 
-- Repository configuration (`.gitignore`, `.env.example`, `docs/progress.md`)
-- SQLite schema initialization (`tasks`, `handovers`, `sessions`, `pending_actions`) and Pydantic v2 validation schemas
-- Version-controlled agent prompt (`backend/app/agent/system_prompt.txt`) supporting English, Hindi, and Hinglish
-- Session lifecycle API (`POST /api/sessions`, `POST /api/sessions/{id}/end`), health/status endpoints (`GET /health`, `GET /api/voice/status`), and full-duplex voice WebSocket (`WS /ws/voice/{session_id}`)
-- Browser `AudioWorklet` PCM capture + resampling (`frontend/public/audio-worklet-processor.js`), `24 kHz` PCM playback queue with barge-in support (`frontend/hooks/useVoiceSession.ts`), audio-reactive monochromatic waveform, live transcript, mute/end controls, and text accessibility fallback
-- Backend Pytest suite (`backend/tests/test_health.py`, `test_schemas_and_db.py`, `test_voice_sessions.py`)
+- **Agent Tools (`backend/app/agent/tools.py`):** `create_tasks`, `list_tasks`, `update_task`, `generate_handover`, `get_last_handover`, plus turn-gated `confirm_pending_action`
+- **REST & WebSocket Endpoints (`backend/app/main.py`):**
+  - `GET /health`, `GET /api/voice/status`
+  - `POST /api/sessions`, `POST /api/sessions/{id}/end`
+  - `GET /api/tasks`, `GET /api/tasks/{id}`, `PATCH /api/tasks/{id}`
+  - `GET /api/handovers`, `GET /api/handovers/latest`, `GET /api/handovers/{id}`
+  - `POST /api/proposals/{id}/confirm`, `POST /api/proposals/{id}/cancel`
+  - `WS /ws/voice/{session_id}`
 
 ## Local Setup (Windows PowerShell)
 
@@ -55,8 +57,6 @@ Copy `.env.example` to `.env` in the repository root and add your `GEMINI_API_KE
 Copy-Item .env.example .env
 ```
 
-See `.env.example` for all supported variables (`GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`, `GEMINI_API_VERSION`, `GEMINI_VOICE_NAME`, `DATABASE_URL`, `APP_TIMEZONE`, `ALLOWED_ORIGINS`, `LOG_LEVEL`, `NEXT_PUBLIC_API_BASE_URL`, `NEXT_PUBLIC_WS_BASE_URL`).
-
 ### 2. Backend
 
 ```powershell
@@ -65,12 +65,6 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
-```
-
-Verify Gemini Live model access once `GEMINI_API_KEY` is configured:
-
-```powershell
-Invoke-RestMethod "http://localhost:8000/api/voice/status?verify=true"
 ```
 
 Run backend tests:

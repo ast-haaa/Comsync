@@ -1,5 +1,15 @@
 import { APP_CONFIG } from "./config";
-import type { SessionRecord, ShiftMode, VoiceStatusSummary } from "@/types/voice";
+import type {
+  HandoverLatestPayload,
+  HandoverRecord,
+  ProposalDecision,
+  SessionRecord,
+  ShiftMode,
+  TaskPriority,
+  TaskRecord,
+  TaskStatus,
+  VoiceStatusSummary,
+} from "@/types/voice";
 
 export interface HealthResponse {
   status: string;
@@ -12,6 +22,18 @@ export interface HealthResponse {
   voice_model: string | null;
   timezone: string;
   timestamp_utc: string;
+}
+
+async function parseErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await response.json()) as { detail?: string };
+    if (data?.detail) {
+      return data.detail;
+    }
+  } catch {
+    // Fallback to plain text
+  }
+  return fallback;
 }
 
 export async function fetchBackendHealth(): Promise<HealthResponse> {
@@ -50,8 +72,7 @@ export async function createVoiceSession(
   });
 
   if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(detail || `Failed to create session (${response.status})`);
+    throw new Error(await parseErrorDetail(response, `Failed to create session (${response.status})`));
   }
 
   return (await response.json()) as SessionRecord;
@@ -62,4 +83,89 @@ export async function endVoiceSession(sessionId: string): Promise<void> {
     method: "POST",
     keepalive: true,
   });
+}
+
+export async function fetchTasks(params?: {
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  location?: string;
+  q?: string;
+}): Promise<TaskRecord[]> {
+  const search = new URLSearchParams();
+  if (params?.status) search.set("status", params.status);
+  if (params?.priority) search.set("priority", params.priority);
+  if (params?.location) search.set("location", params.location);
+  if (params?.q) search.set("q", params.q);
+
+  const query = search.toString();
+  const url = `${APP_CONFIG.apiBaseUrl}/api/tasks${query ? `?${query}` : ""}`;
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, `Failed to fetch tasks (${response.status})`));
+  }
+  return (await response.json()) as TaskRecord[];
+}
+
+export async function patchTask(
+  taskId: number,
+  updates: {
+    status?: TaskStatus;
+    priority?: TaskPriority;
+    description?: string;
+    resolution_notes?: string;
+  }
+): Promise<TaskRecord> {
+  const response = await fetch(`${APP_CONFIG.apiBaseUrl}/api/tasks/${taskId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates),
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, `Failed to update task #${taskId}`));
+  }
+  return (await response.json()) as TaskRecord;
+}
+
+export async function fetchHandovers(): Promise<HandoverRecord[]> {
+  const response = await fetch(`${APP_CONFIG.apiBaseUrl}/api/handovers`, {
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, `Failed to fetch handovers (${response.status})`));
+  }
+  return (await response.json()) as HandoverRecord[];
+}
+
+export async function fetchLatestHandover(): Promise<HandoverLatestPayload> {
+  const response = await fetch(`${APP_CONFIG.apiBaseUrl}/api/handovers/latest`, {
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(
+      await parseErrorDetail(response, `Failed to fetch latest handover (${response.status})`)
+    );
+  }
+  return (await response.json()) as HandoverLatestPayload;
+}
+
+export async function confirmProposalApi(proposalId: string): Promise<ProposalDecision> {
+  const response = await fetch(
+    `${APP_CONFIG.apiBaseUrl}/api/proposals/${encodeURIComponent(proposalId)}/confirm`,
+    { method: "POST" }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to confirm proposal."));
+  }
+  return (await response.json()) as ProposalDecision;
+}
+
+export async function cancelProposalApi(proposalId: string): Promise<ProposalDecision> {
+  const response = await fetch(
+    `${APP_CONFIG.apiBaseUrl}/api/proposals/${encodeURIComponent(proposalId)}/cancel`,
+    { method: "POST" }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to cancel proposal."));
+  }
+  return (await response.json()) as ProposalDecision;
 }

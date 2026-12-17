@@ -200,7 +200,29 @@ class PendingActionResponse(BaseModel):
     action_type: ProposalActionType
     validated_payload: dict[str, Any]
     confirmation_status: ProposalStatus
+    result_payload: dict[str, Any] | None = None
     created_at: datetime
+
+
+class ProposalDecisionResponse(BaseModel):
+    """Result of confirming or cancelling a pending proposal."""
+
+    proposal_id: str
+    session_id: str
+    action_type: ProposalActionType
+    confirmation_status: ProposalStatus
+    already_processed: bool = False
+    result: dict[str, Any] | None = None
+    message: str
+
+
+class HandoverLatestResponse(BaseModel):
+    """Most recent handover snapshot paired with live task status."""
+
+    handover: HandoverResponse | None = None
+    referenced_task_current_states: list[TaskResponse] = Field(default_factory=list)
+    current_open_tasks: list[TaskResponse] = Field(default_factory=list)
+    status_changes_since_handover: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):

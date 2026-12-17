@@ -38,6 +38,12 @@ def init_db(db_path: Path) -> list[str]:
     """Initialize required ShiftRelay SQLite tables if they do not exist."""
     with get_db_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(pending_actions);").fetchall()
+        }
+        if "result_payload" not in cols:
+            conn.execute("ALTER TABLE pending_actions ADD COLUMN result_payload TEXT;")
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
         ).fetchall()

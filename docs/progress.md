@@ -5,31 +5,27 @@
 | Phase | Scope | Time Budget | Status |
 | :--- | :--- | :--- | :--- |
 | Phase 1 | Project foundation | 30 min | Completed |
-| Phase 2 | Voice agent integration | 90 min | Implemented (Pending live key + mic test) |
-| Phase 3 | Agent tools and persistence | 60 min | Pending |
+| Phase 2 | Voice agent integration | 90 min | Implemented (Live key/mic pending) |
+| Phase 3 | Agent tools and persistence | 60 min | Completed (Automated E2E verified) |
 | Phase 4 | All-black UI/UX | 60 min | Pending |
 | Phase 5 | Testing and reliability | 45 min | Pending |
 | Phase 6 | Real-user validation | 45 min | Pending |
 | Phase 7 | Documentation and submission | 30 min | Pending |
 
-## Phase 1: Project Foundation (Completed)
-
-- Root config (`.gitignore`, `.env.example`, `README.md`), FastAPI + SQLite initialization (`tasks`, `handovers`, `sessions`, `pending_actions`), Pydantic validation schemas, and monochromatic Next.js shell (`6/6` backend tests passing, `npm run lint` and `npm run build` passing).
-
-## Phase 2: Voice Agent Integration
+## Phase 3: Agent Tools and Persistent Handover (Completed)
 
 ### Implemented
-- Version-controlled system prompt ([backend/app/agent/system_prompt.txt](file:///e:/Majduri/Comsync/backend/app/agent/system_prompt.txt)) following Relay's English/Hindi/Hinglish operational handover instructions.
-- Backend session services (`create_session`, `get_session`, `end_session`) in `backend/app/services.py` and endpoints `POST /api/sessions`, `POST /api/sessions/{session_id}/end`, `GET /api/voice/status`, and `WS /ws/voice/{session_id}` in `backend/app/main.py`.
-- Gemini Live API bidirectional WebSocket bridge in `backend/app/agent/voice.py` (`google-genai==3.11.1`):
-  - Streams 16 kHz raw 16-bit PCM microphone audio via `send_realtime_input(audio=types.Blob(..., mime_type="audio/pcm;rate=16000"))` and mute end signals (`audio_stream_end=True`).
-  - Streams 24 kHz raw 16-bit PCM responses (`binary` frames), input/output transcriptions, multi-turn `session.receive()` loop, and barge-in `interrupted` signals.
-  - Safe provider error classification (`invalid_api_key`, `quota_exceeded`, `unsupported_model`, `provider_connection_error`) without leaking credentials.
-- Browser audio pipeline & minimal all-black voice UI:
-  - Off-main-thread `AudioWorklet` (`frontend/public/audio-worklet-processor.js`) dynamically resampling browser mic audio (`44.1 kHz` / `48 kHz` / `16 kHz`) to `16 kHz` little-endian Int16 PCM with real RMS amplitude reporting.
-  - Web Audio `24 kHz` Int16 PCM playback queue (`frontend/hooks/useVoiceSession.ts`) with `AnalyserNode` playback metering, barge-in queue cancellation, duplicate connection/stream guards, mic permission error handling, and full track/context cleanup.
-  - Strictly monochromatic `VoiceSessionConsole` and `AudioWaveform` (`frontend/components/voice/`), shift mode selector (`outgoing` / `incoming`), mute/unmute, end session, live transcript, and accessibility text fallback.
+- Shared transactional business logic & validation (`backend/app/services.py`):
+  - ISO-8601 deadline parsing enforcing explicit date+time (`parse_deadline_iso`) normalized to UTC with `Asia/Kolkata` local interpretation.
+  - Active duplicate detection (`find_duplicate_tasks`) and ambiguous reference resolution (`resolve_task_candidates`).
+  - Atomic `confirm_pending_action` & `cancel_pending_action` with `BEGIN IMMEDIATE` transaction guard, `result_payload` persistence, and repeated-confirmation idempotency.
+  - Handover snapshot generation (`_create_handover_in_conn`) grounded strictly in SQLite `tasks`, plus `get_latest_handover_with_live_tasks` highlighting status diffs since the snapshot.
+- Five essential agent tools + spoken confirmation gate (`backend/app/agent/tools.py`):
+  - `create_tasks`, `list_tasks`, `update_task`, `generate_handover`, `get_last_handover`, and `confirm_pending_action` (requiring a subsequent user turn after proposal creation so the model cannot self-authorize writes).
+- Integrated Gemini Live `tool_call`, `tool_call_cancellation`, `send_tool_response`, and UI-to-live-session synchronization (`notify_ui_proposal_decision`) in `backend/app/agent/voice.py`.
+- Required REST endpoints in `backend/app/main.py`: `GET /api/tasks`, `GET /api/tasks/{id}`, `PATCH /api/tasks/{id}`, `GET /api/handovers`, `GET /api/handovers/latest`, `GET /api/handovers/{id}`, `POST /api/proposals/{id}/confirm`, `POST /api/proposals/{id}/cancel`.
+- Frontend proposal review card (`Confirm` / `Cancel`), `Handover` tab in `VoiceSessionConsole.tsx`, and live `/tasks` and `/handovers` database reads.
 
-### Verification Status & Honest Limitations
-- Automated backend suite (`11/11` tests passing) verifies session lifecycle, system prompt injection, error classification, missing-key WebSocket rejection, and mocked bidirectional PCM streaming + interruption handling.
-- Live Gemini Live API connection, model availability on your account (`GEMINI_LIVE_MODEL`), and real spoken microphone + speaker round-trip testing remain **unverified** because `.env` / `GEMINI_API_KEY` is not yet configured in this workspace.
+### Honest Verification Scope
+- All 16 backend Pytest tests (including cross-session Employee A -> End Session -> Employee B resolution via WebSocket tool dispatch) pass deterministically with a scripted mock of Gemini Live.
+- Live Gemini Live API voice-to-tool testing still awaits your `GEMINI_API_KEY` in `.env`.

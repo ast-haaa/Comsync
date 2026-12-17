@@ -2,9 +2,21 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { createVoiceSession, endVoiceSession } from "@/lib/api";
+import {
+  cancelProposalApi,
+  confirmProposalApi,
+  createVoiceSession,
+  endVoiceSession,
+} from "@/lib/api";
 import { APP_CONFIG } from "@/lib/config";
-import type { SessionRecord, ShiftMode, TranscriptEntry, VoiceState } from "@/types/voice";
+import type {
+  PendingProposal,
+  ProposalDecision,
+  SessionRecord,
+  ShiftMode,
+  TranscriptEntry,
+  VoiceState,
+} from "@/types/voice";
 
 const PLAYBACK_SAMPLE_RATE = 24000;
 
@@ -45,9 +57,7 @@ function mergeTranscriptEntries(
 
   const last = prev[prev.length - 1];
   if (last && last.speaker === speaker && !last.isFinal) {
-    const nextText = cleaned.startsWith(last.text)
-      ? cleaned
-      : `${last.text}${last.text.endsWith(" ") || cleaned.startsWith(" ") ? "" : ""}${cleaned}`;
+    const nextText = cleaned.startsWith(last.text) ? cleaned : `${last.text}${cleaned}`;
 
     return [
       ...prev.slice(0, -1),
@@ -82,7 +92,24 @@ function finalizeSpeakerTranscript(
   return [...prev.slice(0, -1), { ...last, isFinal: true }];
 }
 
-export function useVoiceSession() {
+function applyProposalDecision(
+  prev: PendingProposal[],
+  decision: ProposalDecision
+): PendingProposal[] {
+  return prev.map((item) =>
+    item.proposal_id === decision.proposal_id
+      ? {
+          ...item,
+          confirmation_status: decision.confirmation_status,
+          result_payload: decision.result,
+          executing: false,
+          decision_message: decision.message,
+        }
+      : item
+  );
+}
+
+export function useVoiceSession(onOperationalChange?: () => void) {
   const [voiceState, setVoiceState] = useState<VoiceState>("ready");
   const [session, setSession] = useState<SessionRecord | null>(null);
   const [isMuted, setIsMuted] = useState<boolean>(false);
@@ -90,6 +117,7 @@ export function useVoiceSession() {
   const [audioLevel, setAudioLevel] = useState<number>(0);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [proposals, setProposals] = useState<PendingProposal[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [warningMessage, setWarningMessage] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
@@ -112,6 +140,11 @@ export function useVoiceSession() {
   const isMutedRef = useRef<boolean>(false);
   const voiceStateRef = useRef<VoiceState>("ready");
   const sessionIdRef = useRef<string | null>(null);
+  const onChangeRef = useRef(onOperationalChange);
+
+  useEffect(() => {
+    onChangeRef.current = onOperationalChange;
+  }, [onOperationalChange]);
 
   const stopPlaybackQueue = useCallback(() => {
     activeSourcesRef.current.forEach((src) => {
@@ -249,7 +282,11 @@ export function useVoiceSession() {
         }
         const rms = Math.sqrt(sum / dataArray.length);
         setAudioLevel(Math.min(1, rms * 3.2));
-      } else if (isMutedRef.current || voiceStateRef.current === "ready" || voiceStateRef.current === "disconnected") {
+      } else if (
+        isMutedRef.current ||
+        voiceStateRef.current === "ready" ||
+        voiceStateRef.current === "disconnected"
+      ) {
         setAudioLevel(0);
       }
       rafRef.current = window.requestAnimationFrame(tick);
@@ -273,6 +310,7 @@ export function useVoiceSession() {
       setErrorMessage(null);
       setWarningMessage(null);
       setTranscript([]);
+      setProposals([]);
       setElapsedSeconds(0);
       setVoiceState("connecting");
       voiceStateRef.current = "connecting";
@@ -280,7 +318,6 @@ export function useVoiceSession() {
       const useMic = !options?.textOnly;
 
       try {
-        // Initialize playback AudioContext inside user gesture to satisfy autoplay policy
         const playbackCtx = createAudioContext(PLAYBACK_SAMPLE_RATE);
         if (playbackCtx.state === "suspended") {
           await playbackCtx.resume();
@@ -344,7 +381,6 @@ export function useVoiceSession() {
             }
           };
 
-          // Route through silent GainNode instead of destination to avoid self-echo
           const silentGain = captureCtx.createGain();
           silentGain.gain.value = 0;
           sourceNode.connect(workletNode);
@@ -389,6 +425,8 @@ export function useVoiceSession() {
               is_final?: boolean;
               message?: string;
               model?: string;
+              proposal?: PendingProposal;
+              decision?: ProposalDecision;
             };
 
             if (payload.type === "status" && payload.state) {
@@ -405,6 +443,18 @@ export function useVoiceSession() {
               const text = payload.text;
               const isFinal = Boolean(payload.is_final);
               setTranscript((prev) => mergeTranscriptEntries(prev, speaker, text, isFinal));
+            } else if (payload.type === "proposal_created" && payload.proposal) {
+              const incoming = payload.proposal;
+              setProposals((prev) => [
+                incoming,
+                ...prev.filter((p) => p.proposal_id !== incoming.proposal_id),
+              ]);
+            } else if (payload.type === "proposal_resolved" && payload.decision) {
+              const decision = payload.decision;
+              setProposals((prev) => applyProposalDecision(prev, decision));
+              if (decision.confirmation_status === "confirmed") {
+                onChangeRef.current?.();
+              }
             } else if (payload.type === "turn_complete") {
               setTranscript((prev) => finalizeSpeakerTranscript(prev, "assistant"));
             } else if (payload.type === "interrupted") {
@@ -486,6 +536,56 @@ export function useVoiceSession() {
     return true;
   }, []);
 
+  const confirmProposal = useCallback(async (proposalId: string) => {
+    setProposals((prev) =>
+      prev.map((item) =>
+        item.proposal_id === proposalId ? { ...item, executing: true } : item
+      )
+    );
+    try {
+      const decision = await confirmProposalApi(proposalId);
+      setProposals((prev) => applyProposalDecision(prev, decision));
+      if (decision.confirmation_status === "confirmed") {
+        onChangeRef.current?.();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Confirmation failed.";
+      setProposals((prev) =>
+        prev.map((item) =>
+          item.proposal_id === proposalId
+            ? {
+                ...item,
+                executing: false,
+                confirmation_status: "failed",
+                decision_message: msg,
+              }
+            : item
+        )
+      );
+      setErrorMessage(msg);
+    }
+  }, []);
+
+  const cancelProposal = useCallback(async (proposalId: string) => {
+    setProposals((prev) =>
+      prev.map((item) =>
+        item.proposal_id === proposalId ? { ...item, executing: true } : item
+      )
+    );
+    try {
+      const decision = await cancelProposalApi(proposalId);
+      setProposals((prev) => applyProposalDecision(prev, decision));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Cancellation failed.";
+      setProposals((prev) =>
+        prev.map((item) =>
+          item.proposal_id === proposalId ? { ...item, executing: false } : item
+        )
+      );
+      setErrorMessage(msg);
+    }
+  }, []);
+
   const endSession = useCallback(async () => {
     intentionalCloseRef.current = true;
     const activeId = sessionIdRef.current;
@@ -523,7 +623,9 @@ export function useVoiceSession() {
     voiceState === "connecting" ||
     voiceState === "listening" ||
     voiceState === "processing" ||
-    voiceState === "speaking";
+    voiceState === "speaking" ||
+    voiceState === "awaiting_confirmation" ||
+    voiceState === "action_completed";
 
   return {
     voiceState,
@@ -533,6 +635,7 @@ export function useVoiceSession() {
     audioLevel,
     elapsedSeconds,
     transcript,
+    proposals,
     errorMessage,
     warningMessage,
     activeModel,
@@ -540,6 +643,8 @@ export function useVoiceSession() {
     startSession,
     toggleMute,
     sendTextFallback,
+    confirmProposal,
+    cancelProposal,
     endSession,
   };
 }
