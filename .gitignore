@@ -27,6 +27,7 @@ frontend/.next/
 frontend/out/
 frontend/dist/
 frontend/next-env.d.ts
+frontend/*.tsbuildinfo
 npm-debug.log*
 
 # Logs & OS files
