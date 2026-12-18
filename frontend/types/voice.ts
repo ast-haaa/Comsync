@@ -48,6 +48,7 @@ export interface TaskRecord {
   priority_reason: string | null;
   due_at: string | null;
   reported_by: string | null;
+  assigned_to: string | null;
   resolution_notes: string | null;
   is_demo: boolean;
   created_at: string;

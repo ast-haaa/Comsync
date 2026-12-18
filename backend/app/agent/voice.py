@@ -91,9 +91,19 @@ def build_session_instruction(
             "locations, equipment, inferred priority, and deadlines immediately and stage proposals or handovers after missing details are minimal."
         )
     else:
+        assignee_hint = (
+            f"The incoming employee's name is {session.display_name}."
+            if session.display_name
+            else "The incoming employee has not provided their display name yet; ask for their name before assigning tasks if they have not stated it."
+        )
         mode_guidance = (
-            "The employee is in an INCOMING shift handover. Immediately call list_tasks "
-            "or get_last_handover when asked what needs attention, what happened last shift, or what is pending, and help update or resolve tasks."
+            "The employee is in an INCOMING shift handover. When asked what needs attention, what happened last shift, "
+            "or what is pending, silently call get_last_handover and list_tasks FIRST. Present the latest handover summary "
+            "(if one exists) AND explain the live pending tasks along with their priorities, deadlines, and any current assignee, "
+            f"then proactively offer to assign those pending tasks to the incoming employee. {assignee_hint} "
+            "When assigning existing tasks after the employee agrees, NEVER use create_tasks (which would create duplicates); "
+            "silently call update_task with the existing task_id or task_ids and assigned_to FIRST, state the assignment proposal once, "
+            "and obtain explicit confirmation before saving."
         )
 
     lines = [
@@ -142,16 +152,10 @@ def build_live_connect_config(
 ) -> types.LiveConnectConfig:
     """Construct verified LiveConnectConfig for Gemini Live native audio and tools."""
     resolved_tools = get_gemini_tool_declarations() if tools is None else tools
-    thinking_config = (
-        types.ThinkingConfig(thinking_budget=0)
-        if "2.5" in settings.gemini_live_model
-        else None
-    )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=instruction,
         tools=resolved_tools,
-        thinking_config=thinking_config,
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -370,6 +374,8 @@ def _model_already_spoke_confirmation(
             "save",
             "propose",
             "proposed",
+            "assign",
+            "assigned",
             "shall i",
             "should i",
             "would you like",
@@ -379,6 +385,7 @@ def _model_already_spoke_confirmation(
             "प्रस्ताव",
             "कन्फर्म",
             "पुष्टि",
+            "असाइन",
         )
         return len(cleaned) >= 20 and ("?" in cleaned or any(m in lowered for m in prompt_markers))
     if fn_name == "generate_handover":

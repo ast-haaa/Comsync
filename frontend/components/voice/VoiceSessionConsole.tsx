@@ -108,6 +108,14 @@ function getProposalHeading(proposal: PendingProposal): string {
     return count > 1 ? `Confirm ${count} tasks` : "Confirm task";
   }
   if (proposal.action_type === "update_task") {
+    const updates = proposal.validated_payload?.updates as Record<string, unknown> | undefined;
+    if (updates?.assigned_to) {
+      const batch = proposal.validated_payload?.tasks;
+      if (Array.isArray(batch) && batch.length > 1) {
+        return `Confirm assigning ${batch.length} tasks`;
+      }
+      return "Confirm task assignment";
+    }
     return "Confirm task update";
   }
   return "Confirm handover";
@@ -119,7 +127,8 @@ function getActivityLabel(proposal: PendingProposal): string {
     return count > 1 ? `Add ${count} tasks` : "New task";
   }
   if (proposal.action_type === "update_task") {
-    return "Update task";
+    const updates = proposal.validated_payload?.updates as Record<string, unknown> | undefined;
+    return updates?.assigned_to ? "Assign task" : "Update task";
   }
   return "Shift handover";
 }
@@ -149,6 +158,8 @@ function getConfirmedActionLink(proposal: PendingProposal): { href: string; labe
 function formatReadableUpdates(updates: Record<string, unknown> | undefined): string[] {
   if (!updates) return [];
   const rows: string[] = [];
+  if (updates.title) rows.push(`Title: ${String(updates.title)}`);
+  if (updates.assigned_to) rows.push(`Assign to: ${String(updates.assigned_to)}`);
   if (updates.status) rows.push(`Status: ${String(updates.status)}`);
   if (updates.priority) rows.push(`Priority: ${String(updates.priority)}`);
   if (updates.description) rows.push(`Details: ${String(updates.description)}`);
@@ -263,15 +274,35 @@ function InlineConfirmationCard({
 
       {proposal.action_type === "update_task" ? (
         <div className="space-y-1.5 rounded-lg border border-[#242424] bg-[#0D0D0D] px-3.5 py-2.5 text-xs">
-          <p className="font-medium text-[#F5F5F5]">
-            {String(proposal.validated_payload?.task_title || "Existing task")}
-          </p>
-          <p className="text-[11px] text-[#A1A1A1]">
-            {String(proposal.validated_payload?.location || "")}
-            {proposal.validated_payload?.asset_identifier
-              ? ` · ${String(proposal.validated_payload.asset_identifier)}`
-              : ""}
-          </p>
+          {Array.isArray(proposal.validated_payload?.tasks) &&
+          (proposal.validated_payload.tasks as Array<Record<string, unknown>>).length > 0 ? (
+            <div className="divide-y divide-[#242424]">
+              {(proposal.validated_payload.tasks as Array<Record<string, unknown>>).map(
+                (item, idx) => (
+                  <div key={idx} className="py-1.5 first:pt-0 last:pb-0">
+                    <p className="font-medium text-[#F5F5F5]">{String(item.title || "")}</p>
+                    <p className="text-[11px] text-[#A1A1A1]">
+                      {String(item.location || "—")}
+                      {item.asset_identifier ? ` · ${String(item.asset_identifier)}` : ""}
+                      {item.priority ? ` · ${String(item.priority)}` : ""}
+                    </p>
+                  </div>
+                )
+              )}
+            </div>
+          ) : (
+            <>
+              <p className="font-medium text-[#F5F5F5]">
+                {String(proposal.validated_payload?.task_title || "Existing task")}
+              </p>
+              <p className="text-[11px] text-[#A1A1A1]">
+                {String(proposal.validated_payload?.location || "")}
+                {proposal.validated_payload?.asset_identifier
+                  ? ` · ${String(proposal.validated_payload.asset_identifier)}`
+                  : ""}
+              </p>
+            </>
+          )}
           {updateRows.length > 0 || updateDueAt ? (
             <div className="space-y-0.5 pt-1 text-[11px] text-[#F5F5F5]">
               {updateRows.map((row, idx) => (
@@ -842,6 +873,15 @@ export function VoiceSessionConsole() {
                             <p className="font-medium text-[#F5F5F5]">
                               {String(proposal.validated_payload?.task_title || "Existing task")}
                             </p>
+                            {Array.isArray(proposal.validated_payload?.tasks)
+                              ? (
+                                  proposal.validated_payload.tasks as Array<Record<string, unknown>>
+                                ).map((t, idx) => (
+                                  <p key={idx} className="mt-0.5 text-[11px] text-[#A1A1A1]">
+                                    {String(t.title || "")} ({String(t.location || "—")})
+                                  </p>
+                                ))
+                              : null}
                             {formatReadableUpdates(
                               proposal.validated_payload?.updates as
                                 | Record<string, unknown>
@@ -936,6 +976,7 @@ export function VoiceSessionConsole() {
                         <p className="truncate text-[11px] text-[#A1A1A1]">
                           {task.location}
                           {task.asset_identifier ? ` · ${task.asset_identifier}` : ""}
+                          {task.assigned_to ? ` · Assigned to ${task.assigned_to}` : ""}
                           {task.due_at
                             ? ` · Due ${formatDateTimeIST(task.due_at, displayTimezone)}`
                             : ""}

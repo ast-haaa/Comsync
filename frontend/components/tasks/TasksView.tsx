@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -51,15 +51,36 @@ export function TasksView() {
   const [priorityFilter, setPriorityFilter] = useState<string>("");
 
   const [selectedTask, setSelectedTask] = useState<TaskRecord | null>(null);
+  const [editTitle, setEditTitle] = useState<string>("");
   const [editStatus, setEditStatus] = useState<TaskStatus>("Open");
   const [editPriority, setEditPriority] = useState<TaskPriority>("Medium");
+  const [editAssignedTo, setEditAssignedTo] = useState<string>("");
   const [editDescription, setEditDescription] = useState<string>("");
   const [editNotes, setEditNotes] = useState<string>("");
-  const [savingId, setSavingId] = useState<number | null>(null);
+  const [quickSavingId, setQuickSavingId] = useState<number | null>(null);
+  const [savingDetails, setSavingDetails] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const fetchSeqRef = useRef<number>(0);
+
+  const syncTasksQuietly = useCallback(async () => {
+    const reqId = ++fetchSeqRef.current;
+    try {
+      const data = await fetchTasks({
+        status: (statusFilter || undefined) as TaskStatus | undefined,
+        priority: (priorityFilter || undefined) as TaskPriority | undefined,
+        q: searchQuery.trim() || undefined,
+      });
+      if (reqId !== fetchSeqRef.current) return;
+      setTasks(data);
+      setError(null);
+    } catch {
+      // Keep current optimistic state synced from PATCH response if silent background refresh fails
+    }
+  }, [priorityFilter, searchQuery, statusFilter]);
 
   const loadTasks = useCallback(async () => {
+    const reqId = ++fetchSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -68,16 +89,21 @@ export function TasksView() {
         priority: (priorityFilter || undefined) as TaskPriority | undefined,
         q: searchQuery.trim() || undefined,
       });
+      if (reqId !== fetchSeqRef.current) return;
       setTasks(data);
     } catch (err) {
+      if (reqId !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load tasks.");
     } finally {
-      setLoading(false);
+      if (reqId === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [priorityFilter, searchQuery, statusFilter]);
 
   useEffect(() => {
     let active = true;
+    const reqId = ++fetchSeqRef.current;
     const handle = window.setTimeout(() => {
       fetchTasks({
         status: (statusFilter || undefined) as TaskStatus | undefined,
@@ -85,19 +111,19 @@ export function TasksView() {
         q: searchQuery.trim() || undefined,
       })
         .then((data) => {
-          if (!active) return;
+          if (!active || reqId !== fetchSeqRef.current) return;
           setTasks(data);
           setError(null);
         })
         .catch((err) => {
-          if (!active) return;
+          if (!active || reqId !== fetchSeqRef.current) return;
           setError(err instanceof Error ? err.message : "Failed to load tasks.");
         })
         .finally(() => {
-          if (!active) return;
+          if (!active || reqId !== fetchSeqRef.current) return;
           setLoading(false);
         });
-    }, 150);
+    }, 120);
 
     return () => {
       active = false;
@@ -105,54 +131,78 @@ export function TasksView() {
     };
   }, [priorityFilter, searchQuery, statusFilter]);
 
-  function openDetails(task: TaskRecord) {
+  function syncDrawerFields(task: TaskRecord) {
     setSelectedTask(task);
+    setEditTitle(task.title);
     setEditStatus(task.status);
     setEditPriority(task.priority);
+    setEditAssignedTo(task.assigned_to || "");
     setEditDescription(task.description);
     setEditNotes(task.resolution_notes || "");
+  }
+
+  function openDetails(task: TaskRecord) {
+    syncDrawerFields(task);
     setSaveFeedback(null);
     setSaveError(null);
   }
 
   async function handleQuickStatus(task: TaskRecord, nextStatus: TaskStatus) {
-    setSavingId(task.id);
+    if (quickSavingId !== null) return;
+    setQuickSavingId(task.id);
     setError(null);
     try {
       const updated = await patchTask(task.id, { status: nextStatus });
+      fetchSeqRef.current += 1;
       setTasks((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       if (selectedTask?.id === updated.id) {
-        openDetails(updated);
+        syncDrawerFields(updated);
       }
+      void syncTasksQuietly();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update status.");
     } finally {
-      setSavingId(null);
+      setQuickSavingId(null);
     }
   }
 
   async function handleSaveDetails(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedTask) return;
+    if (!selectedTask || savingDetails) return;
 
-    setSavingId(selectedTask.id);
+    const trimmedTitle = editTitle.trim();
+    const trimmedDesc = editDescription.trim();
+    if (trimmedTitle.length < 2) {
+      setSaveError("Title must be at least 2 characters.");
+      return;
+    }
+    if (trimmedDesc.length < 2) {
+      setSaveError("Description must be at least 2 characters.");
+      return;
+    }
+
+    setSavingDetails(true);
     setSaveError(null);
     setSaveFeedback(null);
 
     try {
       const updated = await patchTask(selectedTask.id, {
+        title: trimmedTitle,
         status: editStatus,
         priority: editPriority,
-        description: editDescription,
-        resolution_notes: editNotes,
+        assigned_to: editAssignedTo.trim() || null,
+        description: trimmedDesc,
+        resolution_notes: editNotes.trim() || null,
       });
+      fetchSeqRef.current += 1;
       setTasks((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-      setSelectedTask(updated);
+      syncDrawerFields(updated);
       setSaveFeedback("Changes saved.");
+      void syncTasksQuietly();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : "Failed to save changes.");
     } finally {
-      setSavingId(null);
+      setSavingDetails(false);
     }
   }
 
@@ -241,6 +291,7 @@ export function TasksView() {
                   <th className="px-4 py-3">Task</th>
                   <th className="px-4 py-3">Location</th>
                   <th className="px-4 py-3">Asset</th>
+                  <th className="px-4 py-3">Assigned</th>
                   <th className="px-4 py-3">Priority</th>
                   <th className="px-4 py-3">Status</th>
                   <th className="px-4 py-3">Deadline</th>
@@ -249,13 +300,13 @@ export function TasksView() {
               </thead>
               <tbody className="divide-y divide-[#242424]">
                 {tasks.map((task) => {
-                  const isSaving = savingId === task.id;
+                  const isSaving = quickSavingId === task.id;
                   const nextActionStatus: TaskStatus =
                     task.status === "Resolved" ? "Open" : "Resolved";
 
                   return (
                     <tr key={task.id} className="transition-colors hover:bg-[#181818]">
-                      <td className="max-w-[290px] px-4 py-3.5">
+                      <td className="max-w-[260px] px-4 py-3.5">
                         <button
                           type="button"
                           onClick={() => openDetails(task)}
@@ -270,6 +321,13 @@ export function TasksView() {
                       <td className="px-4 py-3.5 text-[#F5F5F5]">{task.location}</td>
                       <td className="px-4 py-3.5 text-[#A1A1A1]">
                         {task.asset_identifier || "—"}
+                      </td>
+                      <td className="px-4 py-3.5 text-xs">
+                        {task.assigned_to ? (
+                          <span className="text-[#F5F5F5]">{task.assigned_to}</span>
+                        ) : (
+                          <span className="text-[#666666]">Unassigned</span>
+                        )}
                       </td>
                       <td className="px-4 py-3.5 text-xs text-[#A1A1A1]">
                         {task.priority}
@@ -313,14 +371,14 @@ export function TasksView() {
           {/* Mobile compact list layout */}
           <div className="divide-y divide-[#242424] md:hidden">
             {tasks.map((task) => {
-              const isSaving = savingId === task.id;
+              const isSaving = quickSavingId === task.id;
               const nextActionStatus: TaskStatus =
                 task.status === "Resolved" ? "Open" : "Resolved";
 
               return (
                 <div key={task.id} className="space-y-2.5 p-4 text-xs">
                   <div className="flex items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
                       <button
                         type="button"
                         onClick={() => openDetails(task)}
@@ -328,9 +386,11 @@ export function TasksView() {
                       >
                         {task.title}
                       </button>
-                      <p className="mt-0.5 text-xs text-[#A1A1A1]">
+                      <p className="mt-0.5 text-xs text-[#A1A1A1]">{task.description}</p>
+                      <p className="mt-0.5 text-[11px] text-[#A1A1A1]">
                         {task.location}
                         {task.asset_identifier ? ` · ${task.asset_identifier}` : ""}
+                        {task.assigned_to ? ` · Assigned: ${task.assigned_to}` : " · Unassigned"}
                       </p>
                     </div>
                     <span className="shrink-0 text-xs text-[#A1A1A1]">{task.priority}</span>
@@ -419,6 +479,12 @@ export function TasksView() {
                     {selectedTask.reported_by || "Not specified"}
                   </dd>
                 </div>
+                <div className="col-span-2">
+                  <dt className="text-[11px] text-[#666666]">Assigned to</dt>
+                  <dd className="mt-0.5 text-[#F5F5F5]">
+                    {selectedTask.assigned_to || "Unassigned"}
+                  </dd>
+                </div>
                 {selectedTask.priority_reason ? (
                   <div className="col-span-2">
                     <dt className="text-[11px] text-[#666666]">Priority reason</dt>
@@ -428,6 +494,22 @@ export function TasksView() {
               </dl>
 
               <form onSubmit={handleSaveDetails} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="detail-title"
+                    className="block text-xs text-[#A1A1A1]"
+                  >
+                    Title
+                  </label>
+                  <input
+                    id="detail-title"
+                    type="text"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full rounded-lg border border-[#242424] bg-[#0D0D0D] px-3 py-2 text-xs text-[#F5F5F5] outline-none focus:border-[#F5F5F5]"
+                  />
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <label
@@ -466,6 +548,23 @@ export function TasksView() {
                       <option value="High">High</option>
                     </select>
                   </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="detail-assigned-to"
+                    className="block text-xs text-[#A1A1A1]"
+                  >
+                    Assigned to
+                  </label>
+                  <input
+                    id="detail-assigned-to"
+                    type="text"
+                    value={editAssignedTo}
+                    onChange={(e) => setEditAssignedTo(e.target.value)}
+                    placeholder="Unassigned"
+                    className="w-full rounded-lg border border-[#242424] bg-[#0D0D0D] px-3 py-2 text-xs text-[#F5F5F5] placeholder-[#666666] outline-none focus:border-[#F5F5F5]"
+                  />
                 </div>
 
                 <div className="space-y-1.5">
@@ -516,13 +615,13 @@ export function TasksView() {
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="submit"
-                    disabled={savingId === selectedTask.id}
+                    disabled={savingDetails}
                     className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#F5F5F5] px-4 py-2 text-xs font-semibold text-[#080808] hover:bg-[#E2E2E2] disabled:opacity-50"
                   >
-                    {savingId === selectedTask.id ? (
+                    {savingDetails ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : null}
-                    <span>Save changes</span>
+                    <span>{savingDetails ? "Saving..." : "Save changes"}</span>
                   </button>
                   <button
                     type="button"

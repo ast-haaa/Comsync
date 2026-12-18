@@ -109,14 +109,17 @@ export async function fetchTasks(params?: {
 export async function patchTask(
   taskId: number,
   updates: {
+    title?: string;
     status?: TaskStatus;
     priority?: TaskPriority;
+    assigned_to?: string | null;
     description?: string;
-    resolution_notes?: string;
+    resolution_notes?: string | null;
   }
 ): Promise<TaskRecord> {
   const response = await fetch(`${APP_CONFIG.apiBaseUrl}/api/tasks/${taskId}`, {
     method: "PATCH",
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
   });

@@ -132,6 +132,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskResponse:
         priority_reason=row["priority_reason"],
         due_at=_parse_iso(row["due_at"]) if row["due_at"] else None,
         reported_by=row["reported_by"],
+        assigned_to=row["assigned_to"] if "assigned_to" in row.keys() else None,
         resolution_notes=row["resolution_notes"],
         is_demo=bool(row["is_demo"]),
         created_at=_parse_iso(row["created_at"]),
@@ -246,6 +247,7 @@ def list_tasks(
     location: str | None = None,
     priority: TaskPriority | None = None,
     asset_identifier: str | None = None,
+    assigned_to: str | None = None,
     search_query: str | None = None,
 ) -> list[TaskResponse]:
     """List tasks from SQLite with optional deterministic filters."""
@@ -264,6 +266,9 @@ def list_tasks(
     if asset_identifier and asset_identifier.strip():
         clauses.append("LOWER(COALESCE(asset_identifier, '')) LIKE ?")
         params.append(f"%{asset_identifier.strip().lower()}%")
+    if assigned_to and assigned_to.strip():
+        clauses.append("LOWER(COALESCE(assigned_to, '')) LIKE ?")
+        params.append(f"%{assigned_to.strip().lower()}%")
     if search_query and search_query.strip():
         needle = f"%{search_query.strip().lower()}%"
         clauses.append(
@@ -271,10 +276,11 @@ def list_tasks(
             "LOWER(title) LIKE ? OR "
             "LOWER(description) LIKE ? OR "
             "LOWER(location) LIKE ? OR "
-            "LOWER(COALESCE(asset_identifier, '')) LIKE ?"
+            "LOWER(COALESCE(asset_identifier, '')) LIKE ? OR "
+            "LOWER(COALESCE(assigned_to, '')) LIKE ?"
             ")"
         )
-        params.extend([needle, needle, needle, needle])
+        params.extend([needle, needle, needle, needle, needle])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = f"""
@@ -348,10 +354,10 @@ def _insert_tasks_in_conn(
             INSERT INTO tasks (
                 title, description, location, asset_identifier,
                 status, priority, priority_reason, due_at,
-                reported_by, resolution_notes, is_demo,
+                reported_by, assigned_to, resolution_notes, is_demo,
                 created_at, updated_at, resolved_at
             )
-            VALUES (?, ?, ?, ?, 'Open', ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
             """,
             (
                 item.title,
@@ -362,6 +368,7 @@ def _insert_tasks_in_conn(
                 item.priority_reason,
                 due_iso,
                 item.reported_by,
+                item.assigned_to,
                 1 if item.is_demo else 0,
                 now_iso,
                 now_iso,
@@ -387,11 +394,17 @@ def _update_task_in_conn(
         raise NotFoundError(f"Task #{task_id} does not exist.")
 
     existing = _row_to_task(existing_row)
-    changes = updates.model_dump(exclude_unset=True)
-    non_null_changes = {k: v for k, v in changes.items() if v is not None}
-    if not non_null_changes:
+    fields_set = updates.model_fields_set
+    clearable_fields = {"priority_reason", "due_at", "assigned_to", "resolution_notes"}
+    has_required_change = any(
+        getattr(updates, field) is not None
+        for field in ("title", "status", "description", "priority")
+    )
+    has_clearable_change = any(field in fields_set for field in clearable_fields)
+    if not (has_required_change or has_clearable_change):
         raise ValidationDomainError("At least one valid update field must be provided.")
 
+    next_title = updates.title if updates.title is not None else existing.title
     next_status = updates.status if updates.status is not None else existing.status
     next_description = (
         updates.description if updates.description is not None else existing.description
@@ -399,13 +412,16 @@ def _update_task_in_conn(
     next_priority = updates.priority if updates.priority is not None else existing.priority
     next_priority_reason = (
         updates.priority_reason
-        if updates.priority_reason is not None
+        if "priority_reason" in fields_set
         else existing.priority_reason
     )
-    next_due_at = updates.due_at if updates.due_at is not None else existing.due_at
+    next_due_at = updates.due_at if "due_at" in fields_set else existing.due_at
+    next_assigned_to = (
+        updates.assigned_to if "assigned_to" in fields_set else existing.assigned_to
+    )
     next_resolution_notes = (
         updates.resolution_notes
-        if updates.resolution_notes is not None
+        if "resolution_notes" in fields_set
         else existing.resolution_notes
     )
 
@@ -418,22 +434,26 @@ def _update_task_in_conn(
     conn.execute(
         """
         UPDATE tasks
-        SET status = ?,
+        SET title = ?,
+            status = ?,
             description = ?,
             priority = ?,
             priority_reason = ?,
             due_at = ?,
+            assigned_to = ?,
             resolution_notes = ?,
             updated_at = ?,
             resolved_at = ?
         WHERE id = ?
         """,
         (
+            next_title,
             next_status.value,
             next_description,
             next_priority.value,
             next_priority_reason,
             _to_iso(next_due_at) if next_due_at else None,
+            next_assigned_to,
             next_resolution_notes,
             _to_iso(now),
             _to_iso(next_resolved_at) if next_resolved_at else None,
@@ -546,6 +566,7 @@ def _serialize_task_snapshot(task: TaskResponse) -> dict[str, Any]:
         "priority_reason": task.priority_reason,
         "due_at": _to_iso(task.due_at) if task.due_at else None,
         "reported_by": task.reported_by,
+        "assigned_to": task.assigned_to,
         "resolution_notes": task.resolution_notes,
     }
 
@@ -848,15 +869,30 @@ def confirm_pending_action(
                     + ", ".join(f"#{t.id}" for t in created_tasks)
                 )
             elif proposal.action_type == ProposalActionType.UPDATE_TASK:
-                target_id = int(proposal.validated_payload["task_id"])
                 updates = TaskUpdate.model_validate(proposal.validated_payload["updates"])
-                updated_task = _update_task_in_conn(active_conn, target_id, updates)
-                result_data = {
-                    "task": updated_task.model_dump(mode="json"),
-                }
-                summary_msg = (
-                    f"Updated task #{updated_task.id} ({updated_task.status.value})."
-                )
+                raw_ids = proposal.validated_payload.get("task_ids")
+                if isinstance(raw_ids, list) and len(raw_ids) > 0:
+                    updated_tasks = [
+                        _update_task_in_conn(active_conn, int(tid), updates)
+                        for tid in raw_ids
+                    ]
+                    result_data = {
+                        "task_ids": [t.id for t in updated_tasks],
+                        "tasks": [t.model_dump(mode="json") for t in updated_tasks],
+                    }
+                    summary_msg = (
+                        f"Updated {len(updated_tasks)} task(s): "
+                        + ", ".join(f"#{t.id}" for t in updated_tasks)
+                    )
+                else:
+                    target_id = int(proposal.validated_payload["task_id"])
+                    updated_task = _update_task_in_conn(active_conn, target_id, updates)
+                    result_data = {
+                        "task": updated_task.model_dump(mode="json"),
+                    }
+                    summary_msg = (
+                        f"Updated task #{updated_task.id} ({updated_task.status.value})."
+                    )
             elif proposal.action_type == ProposalActionType.GENERATE_HANDOVER:
                 handover = _create_handover_in_conn(
                     active_conn,

@@ -44,6 +44,12 @@ def init_db(db_path: Path) -> list[str]:
         }
         if "result_payload" not in cols:
             conn.execute("ALTER TABLE pending_actions ADD COLUMN result_payload TEXT;")
+        task_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(tasks);").fetchall()
+        }
+        if "assigned_to" not in task_cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_to TEXT;")
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
         ).fetchall()

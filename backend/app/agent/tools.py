@@ -13,6 +13,7 @@ from app.config import Settings
 from app.models import (
     ProposalActionType,
     ProposalStatus,
+    SessionMode,
     TaskPriority,
     TaskStatus,
 )
@@ -28,6 +29,7 @@ from app.services import (
     get_latest_handover_with_live_tasks,
     get_latest_pending_action_for_session,
     get_pending_action,
+    get_task,
     list_tasks,
     parse_deadline_iso,
     resolve_task_candidates,
@@ -479,9 +481,13 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                         type=types.Type.STRING,
                         description="Optional asset identifier filter.",
                     ),
+                    "assigned_to": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional assigned employee name filter.",
+                    ),
                     "search_query": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional keyword search across title, description, location, or asset.",
+                        description="Optional keyword search across title, description, location, asset, or assignee.",
                     ),
                 },
             ),
@@ -489,15 +495,22 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="update_task",
             description=(
-                "Validate and propose updating an existing operational task (status, description, "
-                "priority, deadline, or resolution notes). Requires user confirmation before saving."
+                "Validate and propose updating or assigning one or more existing operational tasks "
+                "(status, assigned_to, description, priority, deadline, title, or resolution notes). "
+                "Always use this instead of create_tasks when assigning or updating existing tasks. "
+                "Requires user confirmation before saving."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "task_id": types.Schema(
                         type=types.Type.INTEGER,
-                        description="Numeric ID of the existing task to update.",
+                        description="Numeric ID of a single existing task to update.",
+                    ),
+                    "task_ids": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.INTEGER),
+                        description="List of numeric IDs when assigning or updating multiple existing tasks together.",
                     ),
                     "location": types.Schema(
                         type=types.Type.STRING,
@@ -510,6 +523,10 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                     "title_query": types.Schema(
                         type=types.Type.STRING,
                         description="Optional keyword hint if task_id is unknown.",
+                    ),
+                    "title": types.Schema(
+                        type=types.Type.STRING,
+                        description="Updated task title.",
                     ),
                     "status": types.Schema(
                         type=types.Type.STRING,
@@ -532,6 +549,10 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                     "due_at": types.Schema(
                         type=types.Type.STRING,
                         description="Updated explicit ISO-8601 date and time deadline.",
+                    ),
+                    "assigned_to": types.Schema(
+                        type=types.Type.STRING,
+                        description="Employee name to assign the existing task(s) to (for example, the incoming shift employee).",
                     ),
                     "resolution_notes": types.Schema(
                         type=types.Type.STRING,
@@ -654,6 +675,31 @@ def _normalize_create_task_item(raw_item: dict[str, Any]) -> dict[str, Any]:
         normalized["priority"] = TaskPriority.LOW.value
 
     return normalized
+
+
+def _resolve_assignee_name(raw_assigned: Any, ctx: SessionToolContext) -> str:
+    """Resolve an employee assignment target without guessing missing names."""
+    cleaned = str(raw_assigned or "").strip()
+    lowered = cleaned.lower()
+    placeholders = {
+        "me",
+        "myself",
+        "self",
+        "incoming",
+        "incoming employee",
+        "the incoming employee",
+        "user",
+        "employee",
+        "not provided",
+        "unknown",
+    }
+    if not cleaned or lowered in placeholders:
+        if ctx.session.display_name and ctx.session.display_name.strip():
+            return ctx.session.display_name.strip()
+        raise ValidationDomainError(
+            "Ask the incoming employee for their name before assigning existing tasks."
+        )
+    return cleaned
 
 
 def _format_local_due(task: TaskResponse, tz_name: str) -> str | None:
@@ -811,31 +857,40 @@ def dispatch_tool_call(
                 location=args.get("location"),
                 priority=priority_val,
                 asset_identifier=args.get("asset_identifier"),
+                assigned_to=args.get("assigned_to"),
                 search_query=args.get("search_query"),
             )
-            return (
-                {
-                    "output": {
-                        "status": "ok",
-                        "count": len(tasks),
-                        "tasks": [t.model_dump(mode="json") for t in tasks],
-                    }
-                },
-                events,
-            )
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "count": len(tasks),
+                "tasks": [t.model_dump(mode="json") for t in tasks],
+            }
+            if ctx.session.mode == SessionMode.INCOMING:
+                payload["incoming_employee_name"] = ctx.session.display_name
+                pending_only = [t for t in tasks if t.status != TaskStatus.RESOLVED]
+                if pending_only:
+                    payload["allocation_guidance"] = (
+                        "Explain pending tasks with their priorities and deadlines, and offer to "
+                        "assign them via update_task (with task_ids/task_id and assigned_to)."
+                    )
+            return ({"output": payload}, events)
 
         if name == "get_last_handover":
             latest = get_latest_handover_with_live_tasks(db_path)
-            return (
-                {
-                    "output": {
-                        "status": "ok",
-                        "has_handover": latest.handover is not None,
-                        "data": latest.model_dump(mode="json"),
-                    }
-                },
-                events,
-            )
+            payload = {
+                "status": "ok",
+                "has_handover": latest.handover is not None,
+                "pending_count": len(latest.current_open_tasks),
+                "data": latest.model_dump(mode="json"),
+            }
+            if ctx.session.mode == SessionMode.INCOMING:
+                payload["incoming_employee_name"] = ctx.session.display_name
+                if latest.current_open_tasks:
+                    payload["allocation_guidance"] = (
+                        "Explain the live pending tasks' priorities and deadlines, and proactively "
+                        "offer to assign them to the incoming employee using update_task (never create_tasks)."
+                    )
+            return ({"output": payload}, events)
 
         if name == "create_tasks":
             raw_items = args.get("tasks")
@@ -962,12 +1017,145 @@ def dispatch_tool_call(
 
         if name == "update_task":
             raw_task_id = args.get("task_id")
+            raw_task_ids = args.get("task_ids")
+            parsed_task_ids: list[int] = []
+
+            if raw_task_ids is not None:
+                if not isinstance(raw_task_ids, list) or len(raw_task_ids) == 0:
+                    raise ValidationDomainError("task_ids must be a non-empty list of integers.")
+                seen_ids: set[int] = set()
+                for item_id in raw_task_ids:
+                    try:
+                        pid = int(item_id)
+                    except (TypeError, ValueError) as exc:
+                        raise ValidationDomainError("task_ids must contain valid integers.") from exc
+                    if pid not in seen_ids:
+                        seen_ids.add(pid)
+                        parsed_task_ids.append(pid)
+
             parsed_task_id: int | None = None
             if raw_task_id is not None:
                 try:
                     parsed_task_id = int(raw_task_id)
                 except (TypeError, ValueError) as exc:
                     raise ValidationDomainError("task_id must be a valid integer.") from exc
+            elif len(parsed_task_ids) == 1:
+                parsed_task_id = parsed_task_ids[0]
+                parsed_task_ids = []
+
+            status_val = _parse_optional_enum(args.get("status"), TaskStatus, "status")
+            priority_val = _parse_optional_enum(args.get("priority"), TaskPriority, "priority")
+            raw_due = args.get("due_at") if "due_at" in args else args.get("deadline")
+            due_dt = (
+                parse_deadline_iso(raw_due, ctx.settings.app_timezone)
+                if raw_due is not None
+                else None
+            )
+
+            update_kwargs: dict[str, Any] = {}
+            if args.get("title") is not None:
+                update_kwargs["title"] = str(args["title"])
+            if status_val is not None:
+                update_kwargs["status"] = status_val
+            if args.get("description") is not None:
+                update_kwargs["description"] = str(args["description"])
+            if priority_val is not None:
+                update_kwargs["priority"] = priority_val
+            if args.get("priority_reason") is not None:
+                update_kwargs["priority_reason"] = str(args["priority_reason"])
+            if due_dt is not None:
+                update_kwargs["due_at"] = due_dt
+            if "assigned_to" in args and args.get("assigned_to") is not None:
+                update_kwargs["assigned_to"] = _resolve_assignee_name(args.get("assigned_to"), ctx)
+            if args.get("resolution_notes") is not None:
+                update_kwargs["resolution_notes"] = str(args["resolution_notes"])
+
+            if not update_kwargs:
+                raise ValidationDomainError(
+                    "Specify at least one field to update (status, assigned_to, description, priority, due_at, title, or resolution_notes)."
+                )
+
+            if len(parsed_task_ids) > 1:
+                target_tasks: list[TaskResponse] = []
+                missing_ids: list[int] = []
+                for tid in parsed_task_ids:
+                    found = get_task(db_path, tid)
+                    if found is None:
+                        missing_ids.append(tid)
+                    else:
+                        target_tasks.append(found)
+                if missing_ids:
+                    return (
+                        {
+                            "error": {
+                                "code": "task_not_found",
+                                "message": (
+                                    f"Existing task(s) #{', #'.join(str(i) for i in missing_ids)} were not found. "
+                                    "Call list_tasks to verify task IDs."
+                                ),
+                            }
+                        },
+                        events,
+                    )
+
+                validated_update = TaskUpdate(**update_kwargs)
+                payload_dict = {
+                    "task_ids": [t.id for t in target_tasks],
+                    "task_title": f"{len(target_tasks)} existing tasks",
+                    "tasks": [
+                        {
+                            "id": t.id,
+                            "title": t.title,
+                            "location": t.location,
+                            "asset_identifier": t.asset_identifier,
+                            "current_status": t.status.value,
+                            "priority": t.priority.value,
+                            "due_at": t.due_at.isoformat() if t.due_at else None,
+                        }
+                        for t in target_tasks
+                    ],
+                    "updates": validated_update.model_dump(mode="json", exclude_unset=True),
+                }
+                reused, blocked = _check_existing_pending(
+                    ctx, ProposalActionType.UPDATE_TASK, payload_dict
+                )
+                if blocked is not None:
+                    return ({"error": blocked}, events)
+
+                is_new = reused is None
+                proposal = reused or create_pending_action(
+                    db_path,
+                    session_id=ctx.session.id,
+                    action_type=ProposalActionType.UPDATE_TASK,
+                    validated_payload=payload_dict,
+                )
+                ctx.record_proposal(proposal.proposal_id, is_new=is_new)
+
+                if is_new:
+                    events.append(
+                        {"type": "proposal_created", "proposal": proposal.model_dump(mode="json")}
+                    )
+                events.append({"type": "status", "state": "awaiting_confirmation"})
+
+                return (
+                    {
+                        "output": {
+                            "status": "awaiting_confirmation",
+                            "proposal_id": proposal.proposal_id,
+                            "task_ids": payload_dict["task_ids"],
+                            "tasks": payload_dict["tasks"],
+                            "proposed_updates": payload_dict["updates"],
+                            "already_proposed": not is_new,
+                            "message": (
+                                f"Update proposal prepared for {len(target_tasks)} existing tasks. "
+                                "Summarize the proposed assignment/update once and obtain user confirmation before claiming it is saved."
+                                if is_new
+                                else f"Update proposal for {len(target_tasks)} tasks is already pending; do not re-ask repeatedly."
+                            ),
+                        }
+                    },
+                    events,
+                )
 
             target, candidates = resolve_task_candidates(
                 db_path,
@@ -1012,34 +1200,6 @@ def dispatch_tool_call(
                         }
                     },
                     events,
-                )
-
-            status_val = _parse_optional_enum(args.get("status"), TaskStatus, "status")
-            priority_val = _parse_optional_enum(args.get("priority"), TaskPriority, "priority")
-            raw_due = args.get("due_at") if "due_at" in args else args.get("deadline")
-            due_dt = (
-                parse_deadline_iso(raw_due, ctx.settings.app_timezone)
-                if raw_due is not None
-                else None
-            )
-
-            update_kwargs: dict[str, Any] = {}
-            if status_val is not None:
-                update_kwargs["status"] = status_val
-            if args.get("description") is not None:
-                update_kwargs["description"] = str(args["description"])
-            if priority_val is not None:
-                update_kwargs["priority"] = priority_val
-            if args.get("priority_reason") is not None:
-                update_kwargs["priority_reason"] = str(args["priority_reason"])
-            if due_dt is not None:
-                update_kwargs["due_at"] = due_dt
-            if args.get("resolution_notes") is not None:
-                update_kwargs["resolution_notes"] = str(args["resolution_notes"])
-
-            if not update_kwargs:
-                raise ValidationDomainError(
-                    "Specify at least one field to update (status, description, priority, due_at, or resolution_notes)."
                 )
 
             if (

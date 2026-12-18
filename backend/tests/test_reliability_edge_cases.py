@@ -332,7 +332,7 @@ def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path, monkeypatch)
         "Test instruction",
         tools=get_gemini_tool_declarations(),
     )
-    assert cfg_25.thinking_config == types.ThinkingConfig(thinking_budget=0)
+    assert cfg_25.thinking_config is None
 
     client = genai.Client(api_key="test-key")
     wire_payload = _live_converters._LiveConnectParameters_to_mldev(
@@ -1583,8 +1583,7 @@ def test_gemini_25_thinking_budget_and_no_double_backend_confirm_note(
     get_settings.cache_clear()
 
     cfg_25 = build_live_connect_config(get_settings(), "Instruction")
-    assert cfg_25.thinking_config is not None
-    assert cfg_25.thinking_config.thinking_budget == 0
+    assert cfg_25.thinking_config is None
 
     turns = [
         {
@@ -1685,3 +1684,159 @@ def test_gemini_25_thinking_budget_and_no_double_backend_confirm_note(
     finally:
         app.state.live_connector = None
         get_settings.cache_clear()
+
+
+def test_patch_task_edits_and_clears_optional_fields_cleanly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify PATCH /api/tasks/{id} updates title/description/assigned_to and clears optional fields."""
+    import sqlite3
+
+    db_file = tmp_path / "legacy_patch.db"
+    # Simulate a pre-existing DB without the assigned_to column to verify init_db migration
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL,
+            location TEXT NOT NULL,
+            asset_identifier TEXT,
+            status TEXT NOT NULL DEFAULT 'Open',
+            priority TEXT NOT NULL DEFAULT 'Medium',
+            priority_reason TEXT,
+            due_at TEXT,
+            reported_by TEXT,
+            resolution_notes TEXT,
+            is_demo INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            resolved_at TEXT
+        );
+        INSERT INTO tasks (title, description, location, asset_identifier, status, priority, resolution_notes, created_at, updated_at)
+        VALUES ('Projector dim', 'Initial description', 'Lab 1', 'Projector 1', 'Open', 'Medium', 'Old note', '2026-12-18T00:00:00+00:00', '2026-12-18T00:00:00+00:00');
+        """
+    )
+    conn.close()
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            patch_resp = client.patch(
+                "/api/tasks/1",
+                json={
+                    "title": "Projector bulb replacement",
+                    "description": "Updated dimmer output description after inspection",
+                    "priority": "High",
+                    "status": "In Progress",
+                    "assigned_to": "Ravi",
+                    "resolution_notes": "",
+                },
+            )
+            assert patch_resp.status_code == 200
+            body = patch_resp.json()
+            assert body["title"] == "Projector bulb replacement"
+            assert body["description"] == "Updated dimmer output description after inspection"
+            assert body["priority"] == "High"
+            assert body["status"] == "In Progress"
+            assert body["assigned_to"] == "Ravi"
+            assert body["resolution_notes"] is None
+
+            # Verify persistence across subsequent GET /api/tasks and clearing assigned_to alone
+            clear_resp = client.patch("/api/tasks/1", json={"assigned_to": ""})
+            assert clear_resp.status_code == 200
+            assert clear_resp.json()["assigned_to"] is None
+
+            all_tasks = client.get("/api/tasks").json()
+            assert len(all_tasks) == 1
+            assert all_tasks[0]["description"] == "Updated dimmer output description after inspection"
+            assert all_tasks[0]["assigned_to"] is None
+    finally:
+        get_settings.cache_clear()
+
+
+def test_incoming_shift_batch_task_allocation_without_duplicates(tmp_path: Path) -> None:
+    """Verify incoming shift retrieves pending tasks and confirms batch assignment to existing rows."""
+    db_file = tmp_path / "incoming_alloc.db"
+    init_db(db_file)
+    settings = _make_settings(db_file)
+
+    ses_out = create_session(db_file, SessionCreate(mode="outgoing", display_name="Neha"))
+    ctx_out = SessionToolContext(session=ses_out, settings=settings)
+    prop, _ = dispatch_tool_call(
+        "create_tasks",
+        {
+            "tasks": [
+                {
+                    "title": "System 12 not booting",
+                    "description": "No display at boot.",
+                    "location": "Lab 2",
+                    "asset_identifier": "System 12",
+                    "priority": "High",
+                    "due_at": "2026-12-19T09:00:00+05:30",
+                },
+                {
+                    "title": "Switch 3 port fault",
+                    "description": "No link LED on port 3.",
+                    "location": "Network Room",
+                    "asset_identifier": "Switch 3",
+                    "priority": "Medium",
+                },
+            ]
+        },
+        ctx_out,
+    )
+    ctx_out.mark_user_activity("Yes")
+    dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": prop["output"]["proposal_id"], "decision": "confirm"},
+        ctx_out,
+    )
+
+    # Incoming session WITH display_name="Ravi"
+    ses_in = create_session(db_file, SessionCreate(mode="incoming", display_name="Ravi"))
+    ctx_in = SessionToolContext(session=ses_in, settings=settings)
+
+    ho_res, _ = dispatch_tool_call("get_last_handover", {}, ctx_in)
+    assert ho_res["output"]["pending_count"] == 2
+    assert ho_res["output"]["incoming_employee_name"] == "Ravi"
+    assert "allocation_guidance" in ho_res["output"]
+
+    list_res, _ = dispatch_tool_call("list_tasks", {"status": "Open"}, ctx_in)
+    assert list_res["output"]["count"] == 2
+    assert list_res["output"]["incoming_employee_name"] == "Ravi"
+
+    # Batch assign via "me" resolves cleanly to session display_name="Ravi" and awaits confirmation
+    assign_prop, events = dispatch_tool_call(
+        "update_task",
+        {"task_ids": [1, 2], "assigned_to": "me"},
+        ctx_in,
+    )
+    assert assign_prop["output"]["status"] == "awaiting_confirmation"
+    assert assign_prop["output"]["task_ids"] == [1, 2]
+    assert assign_prop["output"]["proposed_updates"]["assigned_to"] == "Ravi"
+    assert any(e["type"] == "proposal_created" for e in events)
+    # Not yet persisted before confirmation!
+    assert all(t.assigned_to is None for t in list_tasks(db_file))
+
+    ctx_in.mark_user_activity("Yes")
+    conf_res, _ = dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": assign_prop["output"]["proposal_id"], "decision": "confirm"},
+        ctx_in,
+    )
+    assert conf_res["output"]["confirmation_status"] == "confirmed"
+
+    persisted = list_tasks(db_file)
+    assert len(persisted) == 2
+    assert {t.id for t in persisted} == {1, 2}
+    assert all(t.assigned_to == "Ravi" for t in persisted)
+
+    # Incoming session WITHOUT display_name rejects ambiguous "me" until employee name is given
+    ses_anon = create_session(db_file, SessionCreate(mode="incoming"))
+    ctx_anon = SessionToolContext(session=ses_anon, settings=settings)
+    anon_err, _ = dispatch_tool_call("update_task", {"task_id": 1, "assigned_to": "me"}, ctx_anon)
+    assert anon_err["error"]["code"] == "validation_error"

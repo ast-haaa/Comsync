@@ -52,6 +52,7 @@ class TaskCreate(BaseModel):
     priority_reason: str | None = Field(default=None, max_length=500)
     due_at: datetime | None = None
     reported_by: str | None = Field(default=None, max_length=120)
+    assigned_to: str | None = Field(default=None, max_length=120)
     is_demo: bool = False
 
     @field_validator("title", "description", "location")
@@ -59,7 +60,7 @@ class TaskCreate(BaseModel):
     def check_non_blank(cls, value: str, info) -> str:
         return _strip_required(value, info.field_name)
 
-    @field_validator("asset_identifier", "priority_reason", "reported_by")
+    @field_validator("asset_identifier", "priority_reason", "reported_by", "assigned_to")
     @classmethod
     def clean_optional_fields(cls, value: str | None) -> str | None:
         return _strip_optional(value)
@@ -75,12 +76,21 @@ class TaskUpdate(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    title: str | None = Field(default=None, min_length=2, max_length=200)
     status: TaskStatus | None = None
     description: str | None = Field(default=None, min_length=2, max_length=2000)
     priority: TaskPriority | None = None
     priority_reason: str | None = Field(default=None, max_length=500)
     due_at: datetime | None = None
+    assigned_to: str | None = Field(default=None, max_length=120)
     resolution_notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _strip_required(value, "title")
 
     @field_validator("description")
     @classmethod
@@ -89,7 +99,7 @@ class TaskUpdate(BaseModel):
             return None
         return _strip_required(value, "description")
 
-    @field_validator("priority_reason", "resolution_notes")
+    @field_validator("priority_reason", "assigned_to", "resolution_notes")
     @classmethod
     def clean_optional_text(cls, value: str | None) -> str | None:
         return _strip_optional(value)
@@ -113,6 +123,7 @@ class TaskResponse(BaseModel):
     priority_reason: str | None = None
     due_at: datetime | None = None
     reported_by: str | None = None
+    assigned_to: str | None = None
     resolution_notes: str | None = None
     is_demo: bool = False
     created_at: datetime

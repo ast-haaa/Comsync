@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     priority_reason TEXT,
     due_at TEXT,
     reported_by TEXT,
+    assigned_to TEXT,
     resolution_notes TEXT,
     is_demo INTEGER NOT NULL DEFAULT 0
         CHECK (is_demo IN (0, 1)),

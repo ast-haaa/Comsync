@@ -187,6 +187,7 @@ def get_tasks_list(
     location: str | None = Query(default=None),
     priority: TaskPriority | None = Query(default=None),
     asset_identifier: str | None = Query(default=None),
+    assigned_to: str | None = Query(default=None),
     q: str | None = Query(default=None),
 ) -> list[TaskResponse]:
     """List operational tasks with optional filters."""
@@ -197,6 +198,7 @@ def get_tasks_list(
         location=location,
         priority=priority,
         asset_identifier=asset_identifier,
+        assigned_to=assigned_to,
         search_query=q,
     )
 
