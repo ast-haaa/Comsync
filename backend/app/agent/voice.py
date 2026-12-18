@@ -31,6 +31,7 @@ from app.services import (
     confirm_pending_action,
     end_session,
     get_latest_pending_action_for_session,
+    get_pending_action,
     get_session,
 )
 
@@ -115,9 +116,9 @@ def build_session_instruction(
                 "- Extract title, description, location, asset_identifier, priority, priority_reason, and ISO-8601 due_at automatically from what the user already said. Never ask for information the user already provided or whether maintenance was notified.",
                 f"- Resolve relative deadlines using Today ({today_str}), Tomorrow ({tomorrow_str}), and offset {iso_offset_formatted}; do not demand a deadline if none was stated for routine issues.",
                 "- Always query list_tasks or get_last_handover for task or handover questions.",
-                "- Never ask permission before calling create_tasks, update_task, or generate_handover. Stage the pending proposal FIRST, summarize it briefly once in the user's active language (making clear it is not saved yet), and ask once to save it.",
-                "- When the user asks to generate a handover summary, NEVER ask the user to provide or dictate the summary. Immediately call generate_handover (with empty {} or concise context notes) so it automatically compiles pending issues, completed tasks, priorities, and deadlines, then read the generated summary and ask once to confirm saving.",
-                "- When the user confirms in their active language, immediately call confirm_pending_action once and state the saved result concisely in that same language.",
+                "- Never ask permission before calling create_tasks, update_task, or generate_handover. Silently call the proposal tool FIRST with zero pre-tool speech so the pending confirmation card appears immediately, then summarize the proposal once in the user's active language (making clear it is not saved yet) and ask once to save it.",
+                "- When the user asks to generate a handover summary, NEVER ask the user to provide or dictate the summary. Silently call generate_handover FIRST (with empty {} or concise context notes) so it automatically compiles pending issues, completed tasks, priorities, and deadlines, then read the generated summary once and ask once to confirm saving.",
+                "- When the user confirms in their active language, silently call confirm_pending_action ONCE first (unless already executed by backend/UI) and state the saved result concisely once in that same language. Never repeat a confirmation twice.",
                 "- When the user corrects details before confirmation, call the proposal tool again with updated values.",
                 "- Never invent task or handover IDs.",
             ]
@@ -141,10 +142,16 @@ def build_live_connect_config(
 ) -> types.LiveConnectConfig:
     """Construct verified LiveConnectConfig for Gemini Live native audio and tools."""
     resolved_tools = get_gemini_tool_declarations() if tools is None else tools
+    thinking_config = (
+        types.ThinkingConfig(thinking_budget=0)
+        if "2.5" in settings.gemini_live_model
+        else None
+    )
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         system_instruction=instruction,
         tools=resolved_tools,
+        thinking_config=thinking_config,
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -307,6 +314,91 @@ async def _send_provider_note(
             )
 
 
+def _assistant_already_spoke_confirmation_outcome(text: str) -> bool:
+    """Return True if the model already spoke a complete confirmation outcome without asking."""
+    cleaned = text.strip()
+    if len(cleaned) < 6 or "?" in cleaned:
+        return False
+    lowered = cleaned.lower()
+    reask_markers = (
+        "shall i",
+        "should i",
+        "would you like",
+        "do you want",
+        "please confirm",
+        "कन्फर्म कर",
+        "सेव कर दूँ",
+        "करना चाहेंगे",
+        "क्या मैं",
+    )
+    if any(marker in lowered for marker in reask_markers):
+        return False
+    outcome_markers = (
+        "saved",
+        "confirmed",
+        "cancelled",
+        "canceled",
+        "updated",
+        "resolved",
+        "created",
+        "committed",
+        "सेव हो",
+        "सेव कर दिया",
+        "कन्फर्म",
+        "हो गया",
+        "हो गई",
+        "रद्द",
+    )
+    return any(marker in lowered for marker in outcome_markers)
+
+
+def _model_already_spoke_confirmation(
+    fn_name: str,
+    pre_speech_text: str,
+    response_payload: dict[str, Any],
+) -> bool:
+    """Detect when native-audio already spoke the proposal/confirmation before tool_call."""
+    if "error" in response_payload or "output" not in response_payload:
+        return False
+    cleaned = pre_speech_text.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    if fn_name in {"create_tasks", "update_task"}:
+        prompt_markers = (
+            "confirm",
+            "save",
+            "propose",
+            "proposed",
+            "shall i",
+            "should i",
+            "would you like",
+            "सेव",
+            "कर दूँ",
+            "करना चाहेंगे",
+            "प्रस्ताव",
+            "कन्फर्म",
+            "पुष्टि",
+        )
+        return len(cleaned) >= 20 and ("?" in cleaned or any(m in lowered for m in prompt_markers))
+    if fn_name == "generate_handover":
+        handover_markers = (
+            "confirm",
+            "save",
+            "shall i",
+            "should i",
+            "would you like",
+            "सेव",
+            "कर दूँ",
+            "करना चाहेंगे",
+            "कन्फर्म",
+        )
+        return len(cleaned) >= 45 and ("?" in cleaned or any(m in lowered for m in handover_markers))
+    if fn_name == "confirm_pending_action":
+        return _assistant_already_spoke_confirmation_outcome(cleaned)
+    return False
+
+
 async def _execute_confirmation_from_utterance(
     websocket: WebSocket,
     live_session: Any,
@@ -316,6 +408,8 @@ async def _execute_confirmation_from_utterance(
     utterance: str,
     *,
     from_speech: bool,
+    at_turn_complete: bool = False,
+    already_spoken_text: str = "",
 ) -> bool:
     """Deterministically execute or cancel a pending proposal on matching user confirmation."""
     intent = match_confirmation_intent(utterance)
@@ -391,6 +485,7 @@ async def _execute_confirmation_from_utterance(
             decision.confirmation_status.value,
             decision.already_processed,
         )
+        tool_ctx.ui_notified_ids.add(decision.proposal_id)
         await _send_json(
             websocket,
             {"type": "proposal_resolved", "decision": decision.model_dump(mode="json")},
@@ -399,9 +494,21 @@ async def _execute_confirmation_from_utterance(
             tool_ctx.record_confirmed(pending.proposal_id)
             await _send_json(websocket, {"type": "status", "state": "action_completed"})
         else:
+            tool_ctx.confirmation_handled_ids.add(pending.proposal_id)
             await _send_json(websocket, {"type": "status", "state": "listening"})
 
         try:
+            if decision.already_processed:
+                return True
+            if (
+                from_speech
+                and at_turn_complete
+                and _assistant_already_spoke_confirmation_outcome(already_spoken_text)
+            ):
+                # Model already spoke the confirmation outcome in Turn 1 before turn_complete;
+                # do not trigger a duplicate Turn 2 confirmation message.
+                return True
+
             status_word = (
                 "confirmed and committed"
                 if decision.confirmation_status == ProposalStatus.CONFIRMED
@@ -414,10 +521,13 @@ async def _execute_confirmation_from_utterance(
             if decision.result:
                 note += f" Committed database result: {json.dumps(decision.result)}"
             note += (
-                " Report the exact committed outcome concisely in the user's current conversational language "
+                " Report the exact committed outcome concisely once in the user's current conversational language "
                 "and do not ask for confirmation again."
             )
-            if from_speech:
+            if from_speech and not at_turn_complete:
+                tool_ctx.suppress_confirmation_output = True
+                tool_ctx.pending_speech_confirm_notes[pending.proposal_id] = note
+            elif from_speech:
                 tool_ctx.pending_speech_confirm_notes[pending.proposal_id] = note
             else:
                 await _send_provider_note(
@@ -444,9 +554,14 @@ async def notify_ui_proposal_decision(decision: ProposalDecisionResponse) -> Non
             active.tool_ctx.record_confirmed(decision.proposal_id)
             await _send_json(active.websocket, {"type": "status", "state": "action_completed"})
         else:
+            active.tool_ctx.confirmation_handled_ids.add(decision.proposal_id)
             await _send_json(active.websocket, {"type": "status", "state": "listening"})
     except Exception:
         logger.debug("WebSocket unavailable while broadcasting UI proposal decision.")
+
+    if decision.already_processed or decision.proposal_id in active.tool_ctx.ui_notified_ids:
+        return
+    active.tool_ctx.ui_notified_ids.add(decision.proposal_id)
 
     try:
         status_word = (
@@ -460,7 +575,7 @@ async def notify_ui_proposal_decision(decision: ProposalDecisionResponse) -> Non
         )
         if decision.result:
             note += f" Actual committed data: {json.dumps(decision.result)}"
-        note += " Acknowledge the committed action concisely in the user's current conversational language."
+        note += " Acknowledge the committed action concisely once in the user's current conversational language."
         await _send_provider_note(
             active.live_session, active.tool_ctx, active.provider_write_lock, note
         )
@@ -602,8 +717,14 @@ def _append_transcription_chunk(current: str, incoming: str) -> str:
     """Safely accumulate either delta or cumulative transcription fragments."""
     if not incoming:
         return current
-    if current and incoming.startswith(current):
+    if not current:
         return incoming
+    if incoming == current:
+        return current
+    if len(incoming) > len(current) and incoming.startswith(current):
+        return incoming
+    if len(current) >= 8 and incoming.strip() == current.strip():
+        return current
     return f"{current}{incoming}"
 
 
@@ -620,6 +741,7 @@ async def _forward_provider_messages(
     is_speaking = False
     tx_turn_marked = False
     user_tx_finalized = False
+    suppress_post_tool_output = False
     user_utterance_buf = ""
     assistant_output_buf = ""
     assistant_output_last_sent = ""
@@ -641,6 +763,8 @@ async def _forward_provider_messages(
                             {"type": "transcript_finalize", "speaker": "user"},
                         )
                     t_tool_start = time.perf_counter()
+                    pre_tool_speech = assistant_output_buf.strip()
+                    suppress_next_post_tool = False
                     audio_send_allowed.clear()
                     function_responses: list[types.FunctionResponse] = []
                     try:
@@ -648,12 +772,18 @@ async def _forward_provider_messages(
                             fn_name = str(getattr(func_call, "name", "") or "")
                             fn_args = dict(getattr(func_call, "args", None) or {})
                             call_id = getattr(func_call, "id", None)
+                            proposal_id = ""
                             if fn_name == "confirm_pending_action":
                                 proposal_id = str(fn_args.get("proposal_id") or "")
                                 if not proposal_id:
-                                    proposal_id = tool_ctx.last_confirmed_proposal_id or ""
+                                    proposal_id = (
+                                        tool_ctx.last_confirmed_proposal_id
+                                        or tool_ctx.last_proposal_id
+                                        or ""
+                                    )
                                 if proposal_id:
                                     tool_ctx.pending_speech_confirm_notes.pop(proposal_id, None)
+                                tool_ctx.suppress_confirmation_output = False
 
                             logger.info(
                                 "tool_call_received session_id=%s tool=%s call_id=%s",
@@ -665,10 +795,35 @@ async def _forward_provider_messages(
                                 websocket,
                                 {"type": "status", "state": "processing"},
                             )
-                            async with tool_lock:
-                                response_payload, ws_events = await asyncio.to_thread(
-                                    dispatch_tool_call, fn_name, fn_args, tool_ctx
+                            if (
+                                fn_name == "confirm_pending_action"
+                                and proposal_id
+                                and proposal_id in tool_ctx.confirmation_handled_ids
+                            ):
+                                pending = await asyncio.to_thread(
+                                    get_pending_action,
+                                    tool_ctx.settings.sqlite_path,
+                                    proposal_id,
                                 )
+                                response_payload = {
+                                    "output": pending.model_dump(mode="json")
+                                    if pending is not None
+                                    else {
+                                        "proposal_id": proposal_id,
+                                        "confirmation_status": "confirmed",
+                                        "already_processed": True,
+                                    }
+                                }
+                                response_payload["output"]["already_processed"] = True
+                                response_payload["output"]["message"] = (
+                                    "Already confirmed and committed; do not execute or announce this confirmation again."
+                                )
+                                ws_events = []
+                            else:
+                                async with tool_lock:
+                                    response_payload, ws_events = await asyncio.to_thread(
+                                        dispatch_tool_call, fn_name, fn_args, tool_ctx
+                                    )
                             for evt in ws_events:
                                 if evt.get("type") == "proposal_created":
                                     prop = evt.get("proposal", {})
@@ -678,7 +833,30 @@ async def _forward_provider_messages(
                                         prop.get("proposal_id"),
                                         prop.get("action_type"),
                                     )
+                                elif evt.get("type") == "proposal_resolved":
+                                    dec = evt.get("decision", {})
+                                    dec_id = dec.get("proposal_id")
+                                    if dec_id:
+                                        tool_ctx.ui_notified_ids.add(str(dec_id))
                                 await _send_json(websocket, evt)
+
+                            if _model_already_spoke_confirmation(
+                                fn_name, pre_tool_speech, response_payload
+                            ):
+                                suppress_next_post_tool = True
+                                response_payload = {
+                                    **response_payload,
+                                    "output": {
+                                        **response_payload["output"],
+                                        "message": (
+                                            "Already prepared/completed and already spoken verbally to the user "
+                                            "right before this tool call. Do NOT speak again or repeat the "
+                                            "confirmation; wait silently for the user's response."
+                                        ),
+                                    },
+                                }
+                            elif "error" in response_payload:
+                                suppress_next_post_tool = False
 
                             logger.info(
                                 "tool_executed session_id=%s tool=%s elapsed_ms=%.1f",
@@ -695,6 +873,7 @@ async def _forward_provider_messages(
                                 )
                             )
 
+                        suppress_post_tool_output = suppress_next_post_tool
                         async with provider_write_lock:
                             if not attempt_stop_event.is_set():
                                 await live_session.send_tool_response(
@@ -778,34 +957,48 @@ async def _forward_provider_messages(
                                 provider_write_lock,
                                 utterance_to_check,
                                 from_speech=True,
+                                at_turn_complete=False,
+                                already_spoken_text=assistant_output_buf.strip(),
                             )
 
                     output_tx = getattr(server_content, "output_transcription", None)
                     if output_tx and getattr(output_tx, "text", None):
-                        if user_utterance_buf.strip() and not user_tx_finalized:
-                            user_tx_finalized = True
-                            await _send_json(
-                                websocket,
-                                {"type": "transcript_finalize", "speaker": "user"},
+                        if not tool_ctx.suppress_confirmation_output and not suppress_post_tool_output:
+                            if user_utterance_buf.strip() and not user_tx_finalized:
+                                user_tx_finalized = True
+                                await _send_json(
+                                    websocket,
+                                    {"type": "transcript_finalize", "speaker": "user"},
+                                )
+                            if (
+                                assistant_output_buf
+                                and assistant_output_buf[-1] in ".?!।"
+                                and not output_tx.text[0].isspace()
+                            ):
+                                assistant_output_buf += " "
+                            assistant_output_buf = _append_transcription_chunk(
+                                assistant_output_buf, output_tx.text
                             )
-                        assistant_output_buf = _append_transcription_chunk(
-                            assistant_output_buf, output_tx.text
-                        ).strip()
-                        if assistant_output_buf and assistant_output_buf != assistant_output_last_sent:
-                            assistant_output_last_sent = assistant_output_buf
-                            await _send_json(
-                                websocket,
-                                {
-                                    "type": "transcript",
-                                    "speaker": "assistant",
-                                    "text": assistant_output_buf,
-                                    "is_final": bool(getattr(output_tx, "finished", False)),
-                                },
-                            )
+                            display_assistant = assistant_output_buf.strip()
+                            if display_assistant and display_assistant != assistant_output_last_sent:
+                                assistant_output_last_sent = display_assistant
+                                await _send_json(
+                                    websocket,
+                                    {
+                                        "type": "transcript",
+                                        "speaker": "assistant",
+                                        "text": display_assistant,
+                                        "is_final": bool(getattr(output_tx, "finished", False)),
+                                    },
+                                )
 
                     if getattr(server_content, "interrupted", False):
                         is_speaking = False
                         tool_ctx.assistant_speaking = False
+                        suppress_post_tool_output = False
+                        tool_ctx.suppress_confirmation_output = False
+                        assistant_output_buf = ""
+                        assistant_output_last_sent = ""
                         await _send_json(websocket, {"type": "interrupted"})
                         pending_after_interrupt = await asyncio.to_thread(
                             get_latest_pending_action_for_session,
@@ -828,6 +1021,8 @@ async def _forward_provider_messages(
                     model_turn = getattr(server_content, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
                         for part in model_turn.parts:
+                            if tool_ctx.suppress_confirmation_output or suppress_post_tool_output:
+                                continue
                             inline_data = getattr(part, "inline_data", None)
                             mime_type = (getattr(inline_data, "mime_type", "") or "").lower()
                             audio_data = getattr(inline_data, "data", None)
@@ -844,6 +1039,9 @@ async def _forward_provider_messages(
                         is_speaking = False
                         tool_ctx.assistant_speaking = False
                         tx_turn_marked = False
+                        suppress_post_tool_output = False
+                        tool_ctx.suppress_confirmation_output = False
+                        spoken_this_turn = assistant_output_buf.strip()
                         assistant_output_buf = ""
                         assistant_output_last_sent = ""
                         pending_utterance = user_utterance_buf
@@ -869,6 +1067,8 @@ async def _forward_provider_messages(
                                 provider_write_lock,
                                 pending_utterance,
                                 from_speech=True,
+                                at_turn_complete=True,
+                                already_spoken_text=spoken_this_turn,
                             )
                         pending_after_turn = await asyncio.to_thread(
                             get_latest_pending_action_for_session,
@@ -890,6 +1090,8 @@ async def _forward_provider_messages(
                         if tool_ctx.pending_speech_confirm_notes:
                             notes = "\n".join(tool_ctx.pending_speech_confirm_notes.values())
                             tool_ctx.pending_speech_confirm_notes.clear()
+                            tool_ctx.suppress_confirmation_output = False
+                            suppress_post_tool_output = False
                             try:
                                 await _send_provider_note(
                                     live_session, tool_ctx, provider_write_lock, notes
@@ -1105,10 +1307,12 @@ async def handle_voice_websocket(
 
             err_code, _ = classify_provider_error(first_error)
             logger.warning(
-                "provider_closed session_id=%s code=%s reconnect_attempts=%s",
+                "provider_closed session_id=%s code=%s reconnect_attempts=%s err=%s:%s",
                 session.id,
                 err_code,
                 reconnect_attempts,
+                type(first_error).__name__,
+                str(first_error)[:200],
             )
             if (
                 connected_once

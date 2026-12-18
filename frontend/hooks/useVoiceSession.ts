@@ -60,14 +60,22 @@ function mergeTranscriptEntries(
   if (last && last.speaker === speaker && !last.isFinal) {
     const lastTrimmed = last.text.trim();
     let nextText: string;
-    if (trimmedIncoming.startsWith(lastTrimmed)) {
-      nextText = trimmedIncoming;
-    } else if (lastTrimmed.startsWith(trimmedIncoming)) {
+    if (lastTrimmed === trimmedIncoming) {
       nextText = last.text;
-    } else if (lastTrimmed === trimmedIncoming || lastTrimmed.endsWith(trimmedIncoming)) {
+    } else if (trimmedIncoming.startsWith(lastTrimmed)) {
+      nextText = cleaned.trimStart();
+    } else if (lastTrimmed.length >= 12 && lastTrimmed.startsWith(trimmedIncoming)) {
       nextText = last.text;
     } else {
-      nextText = `${last.text}${cleaned}`;
+      let overlap = 0;
+      const maxOverlap = Math.min(lastTrimmed.length, trimmedIncoming.length);
+      for (let size = maxOverlap; size >= 6; size -= 1) {
+        if (lastTrimmed.endsWith(trimmedIncoming.slice(0, size))) {
+          overlap = size;
+          break;
+        }
+      }
+      nextText = `${last.text}${trimmedIncoming.slice(overlap)}`;
     }
 
     return [
@@ -78,24 +86,6 @@ function mergeTranscriptEntries(
         isFinal,
       },
     ];
-  }
-
-  if (last && last.speaker === speaker && last.isFinal) {
-    const lastTrimmed = last.text.trim();
-    if (
-      lastTrimmed === trimmedIncoming ||
-      trimmedIncoming.startsWith(lastTrimmed) ||
-      lastTrimmed.startsWith(trimmedIncoming)
-    ) {
-      return [
-        ...prev.slice(0, -1),
-        {
-          ...last,
-          text: trimmedIncoming.startsWith(lastTrimmed) ? trimmedIncoming : last.text,
-          isFinal,
-        },
-      ];
-    }
   }
 
   return [
@@ -328,7 +318,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
     source.onended = () => {
       activeSourcesRef.current.delete(source);
       if (activeSourcesRef.current.size === 0) {
-        playbackCooldownUntilRef.current = Date.now() + 150;
+        playbackCooldownUntilRef.current = Date.now() + 350;
         publishAudioLevel(0, true);
         const queuedState = pendingPostPlaybackStateRef.current;
         if (queuedState) {
@@ -393,6 +383,8 @@ export function useVoiceSession(onOperationalChange?: () => void) {
       bargeInChunksRef.current = 0;
       lastLevelUpdateRef.current = 0;
       lastLevelValueRef.current = 0;
+      inFlightProposalIdsRef.current.clear();
+      confirmedProposalIdsRef.current.clear();
       setErrorMessage(null);
       setWarningMessage(null);
       setTranscript([]);
@@ -489,7 +481,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
               }
             } else if (inTailCooldown) {
               bargeInChunksRef.current = 0;
-              if (micLevel < 0.04) {
+              if (micLevel < 0.06) {
                 return;
               }
             } else {

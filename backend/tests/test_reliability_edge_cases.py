@@ -298,17 +298,19 @@ def test_hinglish_confirmation_intents_and_no_pending_guard(tmp_path: Path) -> N
     assert list_tasks(db_file) == []
 
 
-def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path) -> None:
-    """Verify tool schemas serialize canonical 'parameters' and omit incompatible 1011 settings."""
+def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path, monkeypatch) -> None:
+    """Verify tool schemas serialize canonical 'parameters' and model-appropriate thinking settings."""
     from google import genai
     from google.genai import _live_converters, types
 
-    settings = Settings(
+    monkeypatch.delenv("GEMINI_LIVE_MODEL", raising=False)
+    settings_31 = Settings(
         gemini_api_key="test-key",
+        gemini_live_model="gemini-3.1-flash-live-preview",
         database_url=f"sqlite:///{(tmp_path / 'wire.db').as_posix()}",
     )
     cfg = build_live_connect_config(
-        settings,
+        settings_31,
         "Test instruction",
         tools=get_gemini_tool_declarations(),
     )
@@ -320,11 +322,28 @@ def test_gemini_wire_tool_schema_and_latency_config(tmp_path: Path) -> None:
     assert vad.silence_duration_ms == 700
     assert vad.end_of_speech_sensitivity is None
 
+    settings_25 = Settings(
+        gemini_api_key="test-key",
+        gemini_live_model="gemini-2.5-flash-native-audio-preview-12-2025",
+        database_url=f"sqlite:///{(tmp_path / 'wire25.db').as_posix()}",
+    )
+    cfg_25 = build_live_connect_config(
+        settings_25,
+        "Test instruction",
+        tools=get_gemini_tool_declarations(),
+    )
+    assert cfg_25.thinking_config == types.ThinkingConfig(thinking_budget=0)
+
     client = genai.Client(api_key="test-key")
     wire_payload = _live_converters._LiveConnectParameters_to_mldev(
         client._api_client,
-        {"model": settings.gemini_live_model, "config": cfg},
+        {"model": settings_31.gemini_live_model, "config": cfg},
     )
+    wire_payload_25 = _live_converters._LiveConnectParameters_to_mldev(
+        client._api_client,
+        {"model": settings_25.gemini_live_model, "config": cfg_25},
+    )
+    assert "setup" in wire_payload_25
     fn_decls = wire_payload["setup"]["tools"][0]["functionDeclarations"]
     decl_by_name = {
         item.name: item.model_dump(by_alias=True, exclude_none=True)
@@ -1287,3 +1306,382 @@ def test_generate_handover_auto_synthesizes_summary_without_user_text(tmp_path: 
         ctx2,
     )
     assert "System 12 not booting" in ho_gen["output"]["summary"]
+
+
+def test_transcription_chunk_preserves_repeated_digits_and_subwords() -> None:
+    """Delta fragments like '1'+'1' or 'jam'+'ming' must not be dropped by substring checks."""
+    from app.agent.voice import _append_transcription_chunk
+
+    buf = ""
+    for delta in ["the ", "1", "1", ":00 ", "a.m. ", "jam", "ming ", "in ", "Lab ", "1"]:
+        buf = _append_transcription_chunk(buf, delta)
+    assert buf == "the 11:00 a.m. jamming in Lab 1"
+
+    assert _append_transcription_chunk("Hello", "Hello there") == "Hello there"
+    assert _append_transcription_chunk("Hello world", "Hello world") == "Hello world"
+
+
+def test_pre_tool_confirmation_suppresses_duplicate_post_tool_audio_and_text(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If Gemini emits confirmation audio+text before create_tasks, suppress post-tool repeat."""
+    db_file = tmp_path / "suppress_post_tool.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    get_settings.cache_clear()
+
+    pre_audio = b"\x01\x02" * 160
+    post_audio_dup = b"\x03\x04" * 160
+    post_confirm_audio = b"\x05\x06" * 160
+
+    turns = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="System 12 fault in Lab 2", finished=None),
+                        output_transcription=SimpleNamespace(
+                            text="I have proposed fixing System 12 in Lab 2. Shall I save it?",
+                            finished=None,
+                        ),
+                        interrupted=False,
+                        model_turn=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    inline_data=SimpleNamespace(mime_type="audio/pcm;rate=24000", data=pre_audio),
+                                    text=None,
+                                )
+                            ]
+                        ),
+                        turn_complete=False,
+                    ),
+                    go_away=None,
+                ),
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_dup_pre",
+                                name="create_tasks",
+                                args={
+                                    "tasks": [
+                                        {
+                                            "title": "System 12 fault",
+                                            "description": "Fault reported in Lab 2.",
+                                            "location": "Lab 2",
+                                            "asset_identifier": "System 12",
+                                            "priority": "Medium",
+                                        }
+                                    ]
+                                },
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=None,
+                    go_away=None,
+                ),
+                # Simulated native-audio post-tool echo of the exact same confirmation sentence
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(
+                            text="I have proposed fixing System 12 in Lab 2. Shall I save it?",
+                            finished=True,
+                        ),
+                        interrupted=False,
+                        model_turn=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    inline_data=SimpleNamespace(mime_type="audio/pcm;rate=24000", data=post_audio_dup),
+                                    text=None,
+                                )
+                            ]
+                        ),
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                ),
+            ],
+        },
+        # Next turn: user says "Yes." and confirm_pending_action confirms;
+        # Turn #3 afterwards must NOT be muted even when _execute_confirmation_from_utterance checks "Yes."!
+        {
+            "wait_for_input": True,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="Yes.", finished=None),
+                        output_transcription=None,
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=False,
+                    ),
+                    go_away=None,
+                ),
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_conf_after",
+                                name="confirm_pending_action",
+                                args={"decision": "confirm"},
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=None,
+                    go_away=None,
+                ),
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="Task saved.", finished=True),
+                        interrupted=False,
+                        model_turn=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    inline_data=SimpleNamespace(mime_type="audio/pcm;rate=24000", data=post_confirm_audio),
+                                    text=None,
+                                )
+                            ]
+                        ),
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                ),
+            ],
+        },
+        # Turn 3 verifies subsequent speech after "Yes." is never muted by stale suppress flag
+        {
+            "wait_for_input": True,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="Anything else?", finished=None),
+                        output_transcription=SimpleNamespace(text="You are all set.", finished=True),
+                        interrupted=False,
+                        model_turn=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    inline_data=SimpleNamespace(mime_type="audio/pcm;rate=24000", data=post_confirm_audio),
+                                    text=None,
+                                )
+                            ]
+                        ),
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {"wait_for_input": True, "messages": []},
+    ]
+
+    class _AudioAwareSession(_QueuedVoiceSession):
+        async def send_realtime_input(self, **kwargs) -> None:
+            if kwargs.get("audio") is not None:
+                self._input_queue.put_nowait(None)
+            await super().send_realtime_input(**kwargs)
+
+    try:
+        with TestClient(app) as client:
+            ses = client.post("/api/sessions", json={"mode": "outgoing"}).json()
+            fake_session = _AudioAwareSession(turns)
+
+            @asynccontextmanager
+            async def conn(_s, _c):
+                yield fake_session
+
+            app.state.live_connector = conn
+            audio_packets: list[bytes] = []
+            assistant_transcripts: list[str] = []
+
+            with client.websocket_connect(f"/ws/voice/{ses['id']}") as ws:
+                assert ws.receive_json()["state"] == "listening"
+                # Wait for Turn 1 completion
+                while True:
+                    msg = ws.receive()
+                    if msg.get("bytes"):
+                        audio_packets.append(msg["bytes"])
+                    elif msg.get("text"):
+                        evt = json.loads(msg["text"])
+                        if evt.get("type") == "transcript" and evt.get("speaker") == "assistant":
+                            assistant_transcripts.append(evt["text"])
+                        if evt.get("type") == "turn_complete":
+                            break
+
+                assert audio_packets == [pre_audio]
+                assert assistant_transcripts == [
+                    "I have proposed fixing System 12 in Lab 2. Shall I save it?"
+                ]
+                # Tool response told Gemini NOT to repeat itself
+                assert "Do NOT speak again" in fake_session.tool_responses[0][0].response["output"]["message"]
+
+                # Send Turn 2 speech ("Yes.")
+                ws.send_bytes((b"\x00\x05") * 800)
+                while True:
+                    msg = ws.receive()
+                    if msg.get("bytes"):
+                        audio_packets.append(msg["bytes"])
+                    elif msg.get("text"):
+                        evt = json.loads(msg["text"])
+                        if evt.get("type") == "transcript" and evt.get("speaker") == "assistant":
+                            assistant_transcripts.append(evt["text"])
+                        if evt.get("type") == "turn_complete":
+                            break
+
+                # Send Turn 3 speech ("Anything else?") - must NOT be suppressed!
+                ws.send_bytes((b"\x00\x05") * 800)
+                turn3_audio: list[bytes] = []
+                turn3_text: list[str] = []
+                while True:
+                    msg = ws.receive()
+                    if msg.get("bytes"):
+                        turn3_audio.append(msg["bytes"])
+                    elif msg.get("text"):
+                        evt = json.loads(msg["text"])
+                        if evt.get("type") == "transcript" and evt.get("speaker") == "assistant":
+                            turn3_text.append(evt["text"])
+                        if evt.get("type") == "turn_complete":
+                            break
+
+                assert turn3_audio == [post_confirm_audio]
+                assert turn3_text == ["You are all set."]
+                ws.send_json({"type": "end_session"})
+
+            assert len(list_tasks(db_file)) == 1
+    finally:
+        app.state.live_connector = None
+        get_settings.cache_clear()
+
+
+def test_gemini_25_thinking_budget_and_no_double_backend_confirm_note(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify 2.5 config disables thinking overhead and fallback confirm does not trigger Turn 2 if already spoken."""
+    db_file = tmp_path / "no_dup_turn2.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+    get_settings.cache_clear()
+
+    cfg_25 = build_live_connect_config(get_settings(), "Instruction")
+    assert cfg_25.thinking_config is not None
+    assert cfg_25.thinking_config.thinking_budget == 0
+
+    turns = [
+        {
+            "wait_for_input": False,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=SimpleNamespace(
+                        function_calls=[
+                            SimpleNamespace(
+                                id="fc_c1",
+                                name="create_tasks",
+                                args={
+                                    "tasks": [
+                                        {
+                                            "title": "Lab 1 Monitor dead",
+                                            "description": "No display.",
+                                            "location": "Lab 1",
+                                            "asset_identifier": "System 3",
+                                        }
+                                    ]
+                                },
+                            )
+                        ]
+                    ),
+                    tool_call_cancellation=None,
+                    server_content=None,
+                    go_away=None,
+                ),
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=None,
+                        output_transcription=SimpleNamespace(text="Shall I save this task?", finished=True),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                ),
+            ],
+        },
+        # User says "Haan" and model speaks "Task saved." without calling confirm_pending_action;
+        # fallback commits DB cleanly WITHOUT sending a duplicate "[Backend Confirmation Executed]" prompt.
+        {
+            "wait_for_input": True,
+            "messages": [
+                SimpleNamespace(
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                    server_content=SimpleNamespace(
+                        interim_input_transcription=None,
+                        input_transcription=SimpleNamespace(text="Haan", finished=None),
+                        output_transcription=SimpleNamespace(text="Task saved.", finished=True),
+                        interrupted=False,
+                        model_turn=None,
+                        turn_complete=True,
+                    ),
+                    go_away=None,
+                )
+            ],
+        },
+        {"wait_for_input": True, "messages": []},
+    ]
+
+    class _AudioAwareSession(_QueuedVoiceSession):
+        async def send_realtime_input(self, **kwargs) -> None:
+            if kwargs.get("audio") is not None:
+                self._input_queue.put_nowait(None)
+            await super().send_realtime_input(**kwargs)
+
+    try:
+        with TestClient(app) as client:
+            ses = client.post("/api/sessions", json={"mode": "outgoing"}).json()
+            fake_session = _AudioAwareSession(turns)
+
+            @asynccontextmanager
+            async def conn(_s, _c):
+                yield fake_session
+
+            app.state.live_connector = conn
+            with client.websocket_connect(f"/ws/voice/{ses['id']}") as ws:
+                assert ws.receive_json()["state"] == "listening"
+                while True:
+                    evt = ws.receive_json()
+                    if evt.get("type") == "status" and evt.get("state") == "awaiting_confirmation":
+                        break
+                ws.send_bytes((b"\x00\x05") * 800)
+                while True:
+                    evt = ws.receive_json()
+                    if evt.get("type") == "proposal_resolved":
+                        break
+                ws.send_json({"type": "end_session"})
+
+            assert len(list_tasks(db_file)) == 1
+            assert not any("Backend Confirmation Executed" in txt for txt in fake_session.realtime_texts)
+    finally:
+        app.state.live_connector = None
+        get_settings.cache_clear()

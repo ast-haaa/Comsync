@@ -52,6 +52,10 @@ CONFIRM_PHRASES: frozenset[str] = frozenset(
         "yes save it",
         "yes save them",
         "yes save the tasks",
+        "yes save handover",
+        "yes confirm handover",
+        "save handover",
+        "confirm handover",
         "yes confirm",
         "yes confirm and save",
         "yeah",
@@ -331,6 +335,8 @@ class SessionToolContext:
     realtime_audio_active: bool = False
     pending_speech_confirm_notes: dict[str, str] = field(default_factory=dict)
     confirmation_handled_ids: set[str] = field(default_factory=set)
+    ui_notified_ids: set[str] = field(default_factory=set)
+    suppress_confirmation_output: bool = False
 
     def mark_user_activity(self, text: str | None = None) -> None:
         """Record that a real user speech or text turn occurred."""
