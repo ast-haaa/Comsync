@@ -11,9 +11,11 @@ from fastapi.testclient import TestClient
 
 from app.agent.tools import (
     SessionToolContext,
+    detect_spoken_language_hint,
     dispatch_tool_call,
     get_gemini_tool_declarations,
     match_confirmation_intent,
+    normalize_input_transcript_for_session,
 )
 from app.agent.voice import (
     _pcm16_rms,
@@ -1840,3 +1842,103 @@ def test_incoming_shift_batch_task_allocation_without_duplicates(tmp_path: Path)
     ctx_anon = SessionToolContext(session=ses_anon, settings=settings)
     anon_err, _ = dispatch_tool_call("update_task", {"task_id": 1, "assigned_to": "me"}, ctx_anon)
     assert anon_err["error"]["code"] == "validation_error"
+
+
+def test_conversational_permission_flow_across_all_write_tools(tmp_path: Path) -> None:
+    """All four write flows stage first, acknowledge issues, and ask permission without claiming saved."""
+    db_file = tmp_path / "perm_flow.db"
+    init_db(db_file)
+    settings = _make_settings(db_file)
+
+    ses_out = create_session(db_file, SessionCreate(mode="outgoing", display_name="Neha"))
+    instruction = build_session_instruction(ses_out, settings)
+    assert "Shall I create these tasks?" in instruction
+    assert "Shall I save this handover?" in instruction
+    assert "never claim anything is saved" in instruction.lower() or "never say a task" in instruction.lower()
+
+    ctx_out = SessionToolContext(session=ses_out, settings=settings)
+    create_res, _ = dispatch_tool_call(
+        "create_tasks",
+        {
+            "tasks": [
+                {
+                    "title": "Projector lamp fault",
+                    "description": "Projector fails to power on before class.",
+                    "location": "Lab 1",
+                    "asset_identifier": "Projector 1",
+                    "priority": "High",
+                }
+            ]
+        },
+        ctx_out,
+    )
+    msg_create = create_res["output"]["message"].lower()
+    assert "not saved yet" in msg_create
+    assert "acknowledge" in msg_create
+    assert "permission" in msg_create or "shall i" in msg_create
+    assert "displayed to the user" not in msg_create
+
+    ctx_out.mark_user_activity("Yes")
+    confirm_pending_action(
+        db_file, create_res["output"]["proposal_id"], session_id=ses_out.id
+    )
+
+    ho_res, _ = dispatch_tool_call("generate_handover", {}, ctx_out)
+    msg_ho = ho_res["output"]["message"].lower()
+    assert "not saved yet" in msg_ho
+    assert "acknowledge" in msg_ho
+    assert "shall i" in msg_ho
+    assert "displayed to the user" not in msg_ho
+    ctx_out.mark_user_activity("Yes")
+    confirm_pending_action(
+        db_file, ho_res["output"]["proposal_id"], session_id=ses_out.id
+    )
+
+    ses_in = create_session(db_file, SessionCreate(mode="incoming", display_name="Ravi"))
+    ctx_in = SessionToolContext(session=ses_in, settings=settings)
+
+    assign_res, _ = dispatch_tool_call(
+        "update_task", {"task_ids": [1], "assigned_to": "me"}, ctx_in
+    )
+    msg_assign = assign_res["output"]["message"].lower()
+    assert "not saved yet" in msg_assign
+    assert "acknowledge" in msg_assign
+    assert "shall i" in msg_assign
+    ctx_in.mark_user_activity("Yes")
+    confirm_pending_action(
+        db_file, assign_res["output"]["proposal_id"], session_id=ses_in.id
+    )
+
+    resolve_res, _ = dispatch_tool_call(
+        "update_task", {"task_id": 1, "status": "Resolved"}, ctx_in
+    )
+    msg_resolve = resolve_res["output"]["message"].lower()
+    assert "not saved yet" in msg_resolve
+    assert "acknowledge" in msg_resolve
+    assert "shall i" in msg_resolve
+    assert list_tasks(db_file)[0].status == TaskStatus.OPEN
+
+
+def test_spoken_language_preservation_and_english_yes_transcript(tmp_path: Path) -> None:
+    """English turns preserve English 'Yes.' transcript while genuine Hindi/Hinglish stays intact."""
+    assert detect_spoken_language_hint("Lab 2 system 12 is not booting.") == "en"
+    assert detect_spoken_language_hint("Lab 2 mein system 12 kaam nahi kar raha") == "hinglish"
+    assert detect_spoken_language_hint("लैब 2 में सिस्टम 12 खराब है।") == "hi"
+
+    # English context converts stray phonetic Devanagari "यस।" back to "Yes."
+    assert normalize_input_transcript_for_session("यस।", "en") == "Yes."
+    assert normalize_input_transcript_for_session("येस", "en") == "Yes"
+    # Genuine Hindi words remain untouched in both English and Hindi contexts
+    assert normalize_input_transcript_for_session("हाँ।", "en") == "हाँ।"
+    assert normalize_input_transcript_for_session("जी हाँ।", "hi") == "जी हाँ।"
+    assert normalize_input_transcript_for_session("यस।", "hi") == "यस।"
+
+    # Mid-conversation switch updates active_language dynamically
+    db_file = tmp_path / "lang_ctx.db"
+    init_db(db_file)
+    ses = create_session(db_file, SessionCreate(mode="outgoing"))
+    ctx = SessionToolContext(session=ses, settings=_make_settings(db_file))
+    ctx.mark_user_activity("Please speak in English.")
+    assert ctx.active_language == "en"
+    ctx.mark_user_activity("लैब 2 में प्रिंटर बंद है।")
+    assert ctx.active_language == "hi"

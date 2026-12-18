@@ -321,6 +321,98 @@ def match_confirmation_intent(
     return "none"
 
 
+_HINGLISH_MARKERS: frozenset[str] = frozenset(
+    {
+        "mein",
+        "me",
+        "kaam",
+        "nahi",
+        "nahin",
+        "kar",
+        "raha",
+        "rahi",
+        "rahe",
+        "hai",
+        "hain",
+        "aur",
+        "kal",
+        "aaj",
+        "subah",
+        "shaam",
+        "baje",
+        "chal",
+        "kya",
+        "kab",
+        "kaun",
+        "kahan",
+        "kaise",
+        "haan",
+        "han",
+        "ji",
+        "theek",
+        "thik",
+        "bana",
+        "kardo",
+        "hoga",
+        "hogi",
+        "chahiye",
+        "bhi",
+        "abhi",
+        "kyunki",
+        "wala",
+        "wali",
+    }
+)
+
+_DEVANAGARI_ENGLISH_ECHO: dict[str, str] = {
+    "यस": "Yes",
+    "येस": "Yes",
+    "ओके": "Okay",
+    "श्योर": "Sure",
+    "कन्फर्म": "Confirm",
+}
+
+
+def detect_spoken_language_hint(text: str) -> Literal["en", "hi", "hinglish"] | None:
+    """Infer user's spoken language from finalized or substantial utterance text."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in stripped)
+    if has_devanagari:
+        return "hi"
+    words = re.findall(r"[a-z]+", stripped.lower())
+    if not words:
+        return None
+    if any(w in _HINGLISH_MARKERS for w in words):
+        return "hinglish"
+    if len(words) >= 2:
+        return "en"
+    return None
+
+
+def normalize_input_transcript_for_session(
+    text: str,
+    active_language: Literal["en", "hi", "hinglish"] | None,
+) -> str:
+    """Fix stray Devanagari phonetic spellings of English confirmations when English is active."""
+    if not text or active_language != "en":
+        return text
+    stripped = text.strip()
+    if not stripped or not any("\u0900" <= ch <= "\u097f" for ch in stripped):
+        return text
+    trailing = ""
+    core = stripped
+    while core and core[-1] in ".?!।,":
+        trailing = ("." if core[-1] == "।" else core[-1]) + trailing
+        core = core[:-1]
+    core_norm = re.sub(r"\s+", " ", core.strip())
+    replacement = _DEVANAGARI_ENGLISH_ECHO.get(core_norm)
+    if replacement:
+        return f"{replacement}{trailing}"
+    return text
+
+
 @dataclass
 class SessionToolContext:
     """Tracks per-session proposal confirmation state to prevent self-authorization."""
@@ -330,6 +422,7 @@ class SessionToolContext:
     user_turn_seq: int = 0
     proposal_turn_seq: dict[str, int] = field(default_factory=dict)
     last_user_text: str = ""
+    active_language: Literal["en", "hi", "hinglish"] | None = None
     last_proposal_id: str | None = None
     last_confirmed_proposal_id: str | None = None
     last_confirmed_turn_seq: int | None = None
@@ -345,6 +438,15 @@ class SessionToolContext:
         self.user_turn_seq += 1
         if text is not None:
             self.last_user_text = text.strip().lower()
+            detected = detect_spoken_language_hint(text)
+            if detected is not None:
+                self.active_language = detected
+
+    def update_language_from_text(self, text: str) -> None:
+        """Update session language hint once a clearer multi-word user transcript arrives."""
+        detected = detect_spoken_language_hint(text)
+        if detected is not None:
+            self.active_language = detected
 
     def record_proposal(self, proposal_id: str, *, is_new: bool = True) -> None:
         """Bind a newly created proposal to the turn in which it was proposed."""
@@ -870,8 +972,9 @@ def dispatch_tool_call(
                 pending_only = [t for t in tasks if t.status != TaskStatus.RESOLVED]
                 if pending_only:
                     payload["allocation_guidance"] = (
-                        "Explain pending tasks with their priorities and deadlines, and offer to "
-                        "assign them via update_task (with task_ids/task_id and assigned_to)."
+                        "Match the user's spoken language cleanly (pure English if the user spoke English). "
+                        "Explain pending tasks with their priorities and deadlines, and naturally offer to "
+                        "assign them via update_task (with task_ids/task_id and assigned_to). Wait for agreement before staging."
                     )
             return ({"output": payload}, events)
 
@@ -887,8 +990,10 @@ def dispatch_tool_call(
                 payload["incoming_employee_name"] = ctx.session.display_name
                 if latest.current_open_tasks:
                     payload["allocation_guidance"] = (
+                        "Match the user's spoken language cleanly (pure English if the user spoke English). "
                         "Explain the live pending tasks' priorities and deadlines, and proactively "
-                        "offer to assign them to the incoming employee using update_task (never create_tasks)."
+                        "offer to assign them to the incoming employee using update_task (never create_tasks). "
+                        "Wait for user agreement before staging."
                     )
             return ({"output": payload}, events)
 
@@ -1005,10 +1110,12 @@ def dispatch_tool_call(
                         "proposed_tasks": payload_dict["tasks"],
                         "already_proposed": not is_new,
                         "message": (
-                            "Proposal created and displayed to the user with Confirm/Cancel controls. "
-                            "Ask once for explicit confirmation before claiming the tasks are saved."
+                            "Tasks staged for approval (NOT saved yet). In the user's current spoken language, "
+                            "first acknowledge the reported issues, briefly explain the proposed tasks (including "
+                            "locations, priorities, and deadlines), and naturally ask for permission once (for "
+                            "example, 'Shall I create these tasks?'). Never claim the tasks are saved yet."
                             if is_new
-                            else "This exact proposal is already pending and displayed to the user; do not re-ask repeatedly."
+                            else "This exact task proposal is still pending approval; avoid repeating details unless asked."
                         ),
                     }
                 },
@@ -1147,8 +1254,10 @@ def dispatch_tool_call(
                             "proposed_updates": payload_dict["updates"],
                             "already_proposed": not is_new,
                             "message": (
-                                f"Update proposal prepared for {len(target_tasks)} existing tasks. "
-                                "Summarize the proposed assignment/update once and obtain user confirmation before claiming it is saved."
+                                f"Update/assignment proposal staged for {len(target_tasks)} existing task(s) (NOT saved yet). "
+                                "In the user's current spoken language, first acknowledge the request, briefly explain "
+                                "which tasks will be updated or assigned, and naturally ask for permission once (for example, "
+                                "'Shall I assign these tasks?'). Never claim it is already saved."
                                 if is_new
                                 else f"Update proposal for {len(target_tasks)} tasks is already pending; do not re-ask repeatedly."
                             ),
@@ -1258,8 +1367,10 @@ def dispatch_tool_call(
                         "proposed_updates": payload_dict["updates"],
                         "already_proposed": not is_new,
                         "message": (
-                            f"Update proposal prepared for task #{target.id}. Summarize the "
-                            "change once and obtain user confirmation before claiming it is updated."
+                            f"Update proposal staged for task #{target.id} (NOT saved yet). In the user's current "
+                            "spoken language, first acknowledge what the user reported, briefly explain the proposed change "
+                            "(such as marking resolved, assigning, or updating details), and naturally ask for permission once "
+                            "(for example, 'Shall I mark this resolved?'). Never claim it is updated yet."
                             if is_new
                             else f"Update proposal for task #{target.id} is already pending; do not re-ask repeatedly."
                         ),
@@ -1342,9 +1453,10 @@ def dispatch_tool_call(
                         "completed_tasks": [_preview(t) for t in completed_tasks],
                         "already_proposed": not is_new,
                         "message": (
-                            "Handover summary generated and displayed to the user for confirmation. "
-                            "Present the pending issues, completed work, priorities, and deadlines "
-                            "concisely in the user's active language and ask once to confirm saving."
+                            "Handover summary staged for approval (NOT saved yet). In the user's current spoken language, "
+                            "first acknowledge the handover request, present the compiled summary of pending issues, "
+                            "completed work, priorities, and deadlines, and naturally ask for permission once "
+                            "(for example, 'Shall I save this handover?'). Never claim it is saved yet."
                             if is_new
                             else "Handover proposal is already pending; do not re-ask repeatedly."
                         ),

@@ -22,6 +22,7 @@ from app.agent.tools import (
     dispatch_tool_call,
     get_gemini_tool_declarations,
     match_confirmation_intent,
+    normalize_input_transcript_for_session,
 )
 from app.config import Settings
 from app.models import ProposalStatus, SessionMode
@@ -88,7 +89,9 @@ def build_session_instruction(
     if session.mode == SessionMode.OUTGOING:
         mode_guidance = (
             "The employee is in an OUTGOING shift handover. Extract reported tasks, "
-            "locations, equipment, inferred priority, and deadlines immediately and stage proposals or handovers after missing details are minimal."
+            "locations, equipment, inferred priority, and deadlines. Silently call create_tasks "
+            "or generate_handover first once details are clear, then acknowledge the issues, briefly "
+            "explain the proposed action, and naturally ask for permission before saving."
         )
     else:
         assignee_hint = (
@@ -98,12 +101,13 @@ def build_session_instruction(
         )
         mode_guidance = (
             "The employee is in an INCOMING shift handover. When asked what needs attention, what happened last shift, "
-            "or what is pending, silently call get_last_handover and list_tasks FIRST. Present the latest handover summary "
-            "(if one exists) AND explain the live pending tasks along with their priorities, deadlines, and any current assignee, "
+            "or what is pending, silently call get_last_handover and list_tasks FIRST. Strictly matching the user's current "
+            "spoken language (pure English if they spoke English, with no Hinglish words), acknowledge their check-in, present "
+            "the latest handover summary (if one exists) AND live pending tasks with priorities, deadlines, and any current assignee, "
             f"then proactively offer to assign those pending tasks to the incoming employee. {assignee_hint} "
-            "When assigning existing tasks after the employee agrees, NEVER use create_tasks (which would create duplicates); "
-            "silently call update_task with the existing task_id or task_ids and assigned_to FIRST, state the assignment proposal once, "
-            "and obtain explicit confirmation before saving."
+            "When assigning or updating existing tasks, NEVER use create_tasks; silently call update_task with task_id or task_ids "
+            "and assigned_to (or status/updates) FIRST, then acknowledge the request, briefly explain the proposed assignment or update, "
+            "and naturally ask for permission before saving."
         )
 
     lines = [
@@ -122,13 +126,13 @@ def build_session_instruction(
         lines.extend(
             [
                 "Execution Rules:",
-                "- Reply concisely in short plain sentences with no markdown or lists, matching the user's language (pure English for English, natural conversational Hindi without English mixing for Hindi, or Hinglish for mixed input).",
+                "- Reply concisely in short plain sentences with no markdown or lists, strictly matching the user's language (pure English for English input with zero Hindi/Hinglish words, natural conversational Hindi without English mixing for Hindi input, or Hinglish only when the user mixes Hindi and English).",
                 "- Extract title, description, location, asset_identifier, priority, priority_reason, and ISO-8601 due_at automatically from what the user already said. Never ask for information the user already provided or whether maintenance was notified.",
                 f"- Resolve relative deadlines using Today ({today_str}), Tomorrow ({tomorrow_str}), and offset {iso_offset_formatted}; do not demand a deadline if none was stated for routine issues.",
                 "- Always query list_tasks or get_last_handover for task or handover questions.",
-                "- Never ask permission before calling create_tasks, update_task, or generate_handover. Silently call the proposal tool FIRST with zero pre-tool speech so the pending confirmation card appears immediately, then summarize the proposal once in the user's active language (making clear it is not saved yet) and ask once to save it.",
-                "- When the user asks to generate a handover summary, NEVER ask the user to provide or dictate the summary. Silently call generate_handover FIRST (with empty {} or concise context notes) so it automatically compiles pending issues, completed tasks, priorities, and deadlines, then read the generated summary once and ask once to confirm saving.",
-                "- When the user confirms in their active language, silently call confirm_pending_action ONCE first (unless already executed by backend/UI) and state the saved result concisely once in that same language. Never repeat a confirmation twice.",
+                "- Across task creation, handover generation, task assignment, and task updates or resolution: silently call create_tasks, update_task, or generate_handover FIRST with zero pre-tool speech, never claim anything is saved or display-ready before approval, then acknowledge the reported issue or request, briefly explain the proposed action, and naturally ask once for permission (e.g. 'Shall I create these tasks?', 'Shall I save this handover?', 'Shall I assign these tasks?', or 'Shall I mark it resolved?').",
+                "- When the user asks to generate a handover summary, NEVER ask the user to provide or dictate the summary. Silently call generate_handover FIRST (with empty {} or concise context notes) so it compiles pending issues, completed tasks, priorities, and deadlines, then acknowledge the request, present the summary concisely, and naturally ask permission to save it.",
+                "- Execute actions only after explicit user approval (via confirm_pending_action unless already executed by backend/UI), then acknowledge successful completion concisely once in the user's active language without repeating confirmation prompts.",
                 "- When the user corrects details before confirmation, call the proposal tool again with updated values.",
                 "- Never invent task or handover IDs.",
             ]
@@ -164,7 +168,7 @@ def build_live_connect_config(
             )
         ),
         input_audio_transcription=types.AudioTranscriptionConfig(
-            language_codes=["en-US", "en-IN", "hi-IN", "hi-Latn"],
+            language_codes=["en-US", "en-IN", "hi-IN"],
             mode=types.AudioTranscriptionConfigMode.VERBATIM,
         ),
         output_audio_transcription=types.AudioTranscriptionConfig(
@@ -378,9 +382,19 @@ def _model_already_spoke_confirmation(
             "assigned",
             "shall i",
             "should i",
+            "can i",
+            "may i",
             "would you like",
+            "create this",
+            "create these",
+            "mark it",
+            "mark this",
             "सेव",
             "कर दूँ",
+            "करूँ",
+            "बना दूँ",
+            "मार्क कर",
+            "असाइन कर",
             "करना चाहेंगे",
             "प्रस्ताव",
             "कन्फर्म",
@@ -394,9 +408,12 @@ def _model_already_spoke_confirmation(
             "save",
             "shall i",
             "should i",
+            "can i",
+            "may i",
             "would you like",
             "सेव",
             "कर दूँ",
+            "करूँ",
             "करना चाहेंगे",
             "कन्फर्म",
         )
@@ -528,8 +545,8 @@ async def _execute_confirmation_from_utterance(
             if decision.result:
                 note += f" Committed database result: {json.dumps(decision.result)}"
             note += (
-                " Report the exact committed outcome concisely once in the user's current conversational language "
-                "and do not ask for confirmation again."
+                " Acknowledge successful completion concisely once in the user's current spoken language "
+                "(or confirm cancellation if cancelled) and do not re-ask for confirmation."
             )
             if from_speech and not at_turn_complete:
                 tool_ctx.suppress_confirmation_output = True
@@ -906,14 +923,16 @@ async def _forward_provider_messages(
                 if server_content is not None:
                     interim = getattr(server_content, "interim_input_transcription", None)
                     if interim and getattr(interim, "text", None):
-                        user_utterance_buf = _append_transcription_chunk(
-                            user_utterance_buf, interim.text
+                        user_utterance_buf = normalize_input_transcript_for_session(
+                            _append_transcription_chunk(user_utterance_buf, interim.text),
+                            tool_ctx.active_language,
                         )
                         if not tx_turn_marked:
                             tool_ctx.mark_user_activity(user_utterance_buf)
                             tx_turn_marked = True
                         else:
                             tool_ctx.last_user_text = user_utterance_buf.strip().lower()
+                            tool_ctx.update_language_from_text(user_utterance_buf)
                         await _send_json(
                             websocket,
                             {
@@ -926,8 +945,9 @@ async def _forward_provider_messages(
 
                     input_tx = getattr(server_content, "input_transcription", None)
                     if input_tx and getattr(input_tx, "text", None):
-                        user_utterance_buf = _append_transcription_chunk(
-                            user_utterance_buf, input_tx.text
+                        user_utterance_buf = normalize_input_transcript_for_session(
+                            _append_transcription_chunk(user_utterance_buf, input_tx.text),
+                            tool_ctx.active_language,
                         )
                         user_tx_finalized = False
                         if not tx_turn_marked:
@@ -935,6 +955,7 @@ async def _forward_provider_messages(
                             tx_turn_marked = True
                         else:
                             tool_ctx.last_user_text = user_utterance_buf.strip().lower()
+                            tool_ctx.update_language_from_text(user_utterance_buf)
                         finished = bool(getattr(input_tx, "finished", False))
                         await _send_json(
                             websocket,
@@ -946,7 +967,11 @@ async def _forward_provider_messages(
                             },
                         )
                         if finished:
-                            utterance_to_check = user_utterance_buf
+                            utterance_to_check = normalize_input_transcript_for_session(
+                                user_utterance_buf,
+                                tool_ctx.active_language,
+                            )
+                            tool_ctx.update_language_from_text(utterance_to_check)
                             user_utterance_buf = ""
                             tx_turn_marked = False
                             user_tx_finalized = True
@@ -1051,12 +1076,21 @@ async def _forward_provider_messages(
                         spoken_this_turn = assistant_output_buf.strip()
                         assistant_output_buf = ""
                         assistant_output_last_sent = ""
-                        pending_utterance = user_utterance_buf
+                        pending_utterance = normalize_input_transcript_for_session(
+                            user_utterance_buf,
+                            tool_ctx.active_language,
+                        )
                         user_utterance_buf = ""
                         if pending_utterance.strip() and not user_tx_finalized:
+                            tool_ctx.update_language_from_text(pending_utterance)
                             await _send_json(
                                 websocket,
-                                {"type": "transcript_finalize", "speaker": "user"},
+                                {
+                                    "type": "transcript",
+                                    "speaker": "user",
+                                    "text": pending_utterance,
+                                    "is_final": True,
+                                },
                             )
                         user_tx_finalized = False
                         if pending_utterance.strip():
