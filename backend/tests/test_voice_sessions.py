@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from app.agent.voice import (
+    _append_transcription_chunk,
     build_live_connect_config,
     build_session_instruction,
     classify_provider_error,
@@ -103,6 +104,32 @@ def test_system_prompt_and_live_config(tmp_path: Path) -> None:
     config = build_live_connect_config(settings, instruction)
     assert config.input_audio_transcription is not None
     assert config.output_audio_transcription is not None
+
+
+def test_live_config_preserves_language_hints_and_transcript_accumulation(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "language.db"
+    init_db(db_file)
+    session = create_session(
+        db_file,
+        SessionCreate(mode="outgoing", display_name="English Speaker"),
+    )
+    settings = Settings(
+        gemini_api_key="test-key",
+        database_url=f"sqlite:///{db_file.as_posix()}",
+    )
+
+    config = build_live_connect_config(
+        settings,
+        build_session_instruction(session, settings, tools_enabled=True),
+    )
+
+    language_codes = config.input_audio_transcription.language_codes
+    assert "en-US" in language_codes
+    assert "hi-IN" in language_codes
+    assert _append_transcription_chunk("", "Hello") == "Hello"
+    assert _append_transcription_chunk("Hello", "Hello there") == "Hello there"
 
 
 def test_voice_status_and_error_classification(tmp_path: Path, monkeypatch) -> None:

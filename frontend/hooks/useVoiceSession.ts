@@ -62,6 +62,8 @@ function mergeTranscriptEntries(
     let nextText: string;
     if (trimmedIncoming.startsWith(lastTrimmed)) {
       nextText = trimmedIncoming;
+    } else if (lastTrimmed.startsWith(trimmedIncoming)) {
+      nextText = last.text;
     } else if (lastTrimmed === trimmedIncoming || lastTrimmed.endsWith(trimmedIncoming)) {
       nextText = last.text;
     } else {
@@ -78,8 +80,22 @@ function mergeTranscriptEntries(
     ];
   }
 
-  if (last && last.speaker === speaker && last.isFinal && last.text.trim() === trimmedIncoming) {
-    return prev;
+  if (last && last.speaker === speaker && last.isFinal) {
+    const lastTrimmed = last.text.trim();
+    if (
+      lastTrimmed === trimmedIncoming ||
+      trimmedIncoming.startsWith(lastTrimmed) ||
+      lastTrimmed.startsWith(trimmedIncoming)
+    ) {
+      return [
+        ...prev.slice(0, -1),
+        {
+          ...last,
+          text: trimmedIncoming.startsWith(lastTrimmed) ? trimmedIncoming : last.text,
+          isFinal,
+        },
+      ];
+    }
   }
 
   return [
@@ -155,6 +171,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
   const voiceStateRef = useRef<VoiceState>("ready");
   const sessionIdRef = useRef<string | null>(null);
   const inFlightProposalIdsRef = useRef<Set<string>>(new Set());
+  const confirmedProposalIdsRef = useRef<Set<string>>(new Set());
   const onChangeRef = useRef(onOperationalChange);
 
   useEffect(() => {
@@ -601,6 +618,12 @@ export function useVoiceSession(onOperationalChange?: () => void) {
               );
             } else if (payload.type === "proposal_resolved" && payload.decision) {
               const decision = payload.decision;
+              const isNewConfirmation =
+                decision.confirmation_status === "confirmed" &&
+                !confirmedProposalIdsRef.current.has(decision.proposal_id);
+              if (decision.confirmation_status === "confirmed") {
+                confirmedProposalIdsRef.current.add(decision.proposal_id);
+              }
               setProposals((prev) => {
                 const next = applyProposalDecision(prev, decision);
                 hasPendingProposalRef.current = next.some(
@@ -608,7 +631,7 @@ export function useVoiceSession(onOperationalChange?: () => void) {
                 );
                 return next;
               });
-              if (decision.confirmation_status === "confirmed") {
+              if (isNewConfirmation) {
                 onChangeRef.current?.();
               }
             } else if (payload.type === "proposal_failed" && payload.proposal_id) {
@@ -745,8 +768,14 @@ export function useVoiceSession(onOperationalChange?: () => void) {
       );
       try {
         const decision = await confirmProposalApi(proposalId);
-        setProposals((prev) => applyProposalDecision(prev, decision));
+        const isNewConfirmation =
+          decision.confirmation_status === "confirmed" &&
+          !confirmedProposalIdsRef.current.has(proposalId);
         if (decision.confirmation_status === "confirmed") {
+          confirmedProposalIdsRef.current.add(proposalId);
+        }
+        setProposals((prev) => applyProposalDecision(prev, decision));
+        if (isNewConfirmation) {
           onChangeRef.current?.();
         }
       } catch (err) {

@@ -202,22 +202,7 @@ function InlineConfirmationCard({
   }
 
   if (isConfirmed) {
-    const link = getConfirmedActionLink(proposal);
-    return (
-      <div className="animate-card-in flex items-center justify-between gap-3 rounded-xl border border-[#242424] bg-[#111111] px-4 py-3">
-        <div className="flex items-center gap-2.5 text-sm text-[#F5F5F5]">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[#F5F5F5]" />
-          <span className="font-medium">{getConfirmedHeadline(proposal)}</span>
-        </div>
-        <Link
-          href={link.href}
-          className="inline-flex items-center gap-1 text-xs font-medium text-[#A1A1A1] transition-colors hover:text-[#F5F5F5]"
-        >
-          <span>{link.label}</span>
-          <ArrowUpRight className="h-3.5 w-3.5" />
-        </Link>
-      </div>
-    );
+    return null;
   }
 
   const updateRows = formatReadableUpdates(

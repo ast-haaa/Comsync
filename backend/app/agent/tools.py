@@ -330,6 +330,7 @@ class SessionToolContext:
     assistant_speaking: bool = False
     realtime_audio_active: bool = False
     pending_speech_confirm_notes: dict[str, str] = field(default_factory=dict)
+    confirmation_handled_ids: set[str] = field(default_factory=set)
 
     def mark_user_activity(self, text: str | None = None) -> None:
         """Record that a real user speech or text turn occurred."""
@@ -349,6 +350,7 @@ class SessionToolContext:
         """Track the latest confirmed proposal and turn for idempotent tool follow-ups."""
         self.last_confirmed_proposal_id = proposal_id
         self.last_confirmed_turn_seq = self.user_turn_seq
+        self.confirmation_handled_ids.add(proposal_id)
 
     def can_spoken_confirm(self, proposal_id: str) -> bool:
         """Verify that user input occurred strictly after the proposal was created."""

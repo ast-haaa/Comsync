@@ -152,8 +152,13 @@ def build_live_connect_config(
                 )
             )
         ),
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
+        input_audio_transcription=types.AudioTranscriptionConfig(
+            language_codes=["en-US", "en-IN", "hi-IN", "hi-Latn"],
+            mode=types.AudioTranscriptionConfigMode.VERBATIM,
+        ),
+        output_audio_transcription=types.AudioTranscriptionConfig(
+            mode=types.AudioTranscriptionConfigMode.VERBATIM,
+        ),
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
@@ -324,6 +329,8 @@ async def _execute_confirmation_from_utterance(
         )
         if pending is None or not tool_ctx.can_spoken_confirm(pending.proposal_id):
             return False
+        if pending.proposal_id in tool_ctx.confirmation_handled_ids:
+            return True
 
         logger.info(
             "confirmation_received session_id=%s proposal_id=%s intent=%s source=%s",
@@ -614,6 +621,8 @@ async def _forward_provider_messages(
     tx_turn_marked = False
     user_tx_finalized = False
     user_utterance_buf = ""
+    assistant_output_buf = ""
+    assistant_output_last_sent = ""
 
     try:
         while not attempt_stop_event.is_set():
@@ -639,6 +648,12 @@ async def _forward_provider_messages(
                             fn_name = str(getattr(func_call, "name", "") or "")
                             fn_args = dict(getattr(func_call, "args", None) or {})
                             call_id = getattr(func_call, "id", None)
+                            if fn_name == "confirm_pending_action":
+                                proposal_id = str(fn_args.get("proposal_id") or "")
+                                if not proposal_id:
+                                    proposal_id = tool_ctx.last_confirmed_proposal_id or ""
+                                if proposal_id:
+                                    tool_ctx.pending_speech_confirm_notes.pop(proposal_id, None)
 
                             logger.info(
                                 "tool_call_received session_id=%s tool=%s call_id=%s",
@@ -718,7 +733,7 @@ async def _forward_provider_messages(
                             {
                                 "type": "transcript",
                                 "speaker": "user",
-                                "text": interim.text,
+                                "text": user_utterance_buf,
                                 "is_final": False,
                             },
                         )
@@ -740,7 +755,7 @@ async def _forward_provider_messages(
                             {
                                 "type": "transcript",
                                 "speaker": "user",
-                                "text": input_tx.text,
+                                "text": user_utterance_buf,
                                 "is_final": finished,
                             },
                         )
@@ -773,15 +788,20 @@ async def _forward_provider_messages(
                                 websocket,
                                 {"type": "transcript_finalize", "speaker": "user"},
                             )
-                        await _send_json(
-                            websocket,
-                            {
-                                "type": "transcript",
-                                "speaker": "assistant",
-                                "text": output_tx.text,
-                                "is_final": bool(getattr(output_tx, "finished", False)),
-                            },
-                        )
+                        assistant_output_buf = _append_transcription_chunk(
+                            assistant_output_buf, output_tx.text
+                        ).strip()
+                        if assistant_output_buf and assistant_output_buf != assistant_output_last_sent:
+                            assistant_output_last_sent = assistant_output_buf
+                            await _send_json(
+                                websocket,
+                                {
+                                    "type": "transcript",
+                                    "speaker": "assistant",
+                                    "text": assistant_output_buf,
+                                    "is_final": bool(getattr(output_tx, "finished", False)),
+                                },
+                            )
 
                     if getattr(server_content, "interrupted", False):
                         is_speaking = False
@@ -824,6 +844,8 @@ async def _forward_provider_messages(
                         is_speaking = False
                         tool_ctx.assistant_speaking = False
                         tx_turn_marked = False
+                        assistant_output_buf = ""
+                        assistant_output_last_sent = ""
                         pending_utterance = user_utterance_buf
                         user_utterance_buf = ""
                         if pending_utterance.strip() and not user_tx_finalized:
