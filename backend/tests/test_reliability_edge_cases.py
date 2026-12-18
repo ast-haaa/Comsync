@@ -1190,3 +1190,100 @@ def test_barge_in_interrupted_preserves_user_confirmation_buffer(
     finally:
         app.state.live_connector = None
         get_settings.cache_clear()
+
+
+def test_generate_handover_auto_synthesizes_summary_without_user_text(tmp_path: Path) -> None:
+    """Calling generate_handover with {} or generic placeholder automatically summarizes tasks, priorities, and deadlines."""
+    from datetime import datetime, timezone
+    from app.services import get_handover
+
+    db_file = tmp_path / "auto_handover.db"
+    init_db(db_file)
+    settings = _make_settings(db_file)
+    ses_out = create_session(db_file, SessionCreate(mode="outgoing", display_name="Neha"))
+    ctx = SessionToolContext(session=ses_out, settings=settings)
+
+    due_iso = "2026-12-18T03:30:00+00:00"  # 09:00 AM IST
+    prop_t, _ = dispatch_tool_call(
+        "create_tasks",
+        {
+            "tasks": [
+                {
+                    "title": "System 12 not booting",
+                    "description": "Power light blinks with no display.",
+                    "location": "Lab 2",
+                    "asset_identifier": "System 12",
+                    "priority": "High",
+                    "priority_reason": "9 AM practical",
+                    "due_at": due_iso,
+                },
+                {
+                    "title": "Keyboard replacement",
+                    "description": "Replaced broken keyboard.",
+                    "location": "Lab 1",
+                    "asset_identifier": "System 4",
+                    "priority": "Low",
+                },
+            ]
+        },
+        ctx,
+    )
+    ctx.mark_user_activity("Yes")
+    dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": prop_t["output"]["proposal_id"], "decision": "confirm"},
+        ctx,
+    )
+    # Mark task #2 resolved so handover includes both pending and completed items
+    prop_u, _ = dispatch_tool_call(
+        "update_task",
+        {"asset_identifier": "System 4", "location": "Lab 1", "status": "Resolved"},
+        ctx,
+    )
+    ctx.mark_user_activity("Yes")
+    dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": prop_u["output"]["proposal_id"], "decision": "confirm"},
+        ctx,
+    )
+
+    # User asks "Generate a handover summary" -> called with NO summary args
+    ho_resp, ho_evts = dispatch_tool_call("generate_handover", {}, ctx)
+    assert "output" in ho_resp
+    out = ho_resp["output"]
+    assert out["status"] == "awaiting_confirmation"
+    assert "System 12 not booting" in out["summary"]
+    assert "High priority" in out["summary"]
+    assert "Lab 2" in out["summary"]
+    assert "9:00 AM" in out["summary"]
+    assert "Keyboard replacement" in out["summary"]
+    assert any(e["type"] == "proposal_created" for e in ho_evts)
+    assert get_handover(db_file, 1) is None  # Never saved before confirmation
+
+    ctx.mark_user_activity("Yes")
+    ho_conf, _ = dispatch_tool_call(
+        "confirm_pending_action",
+        {"proposal_id": out["proposal_id"], "decision": "confirm"},
+        ctx,
+    )
+    assert ho_conf["output"]["confirmation_status"] == "confirmed"
+
+    # Incoming shift session retrieves the saved handover snapshot via get_last_handover
+    ses_in = create_session(db_file, SessionCreate(mode="incoming", display_name="Arjun"))
+    ctx_in = SessionToolContext(session=ses_in, settings=settings)
+    last_ho, _ = dispatch_tool_call("get_last_handover", {}, ctx_in)
+    assert last_ho["output"]["has_handover"] is True
+    saved_ho = last_ho["output"]["data"]["handover"]
+    assert "System 12 not booting" in saved_ho["summary"]
+    assert len(saved_ho["pending_tasks"]) == 1
+    assert len(saved_ho["completed_tasks"]) == 1
+
+    # Also verify generic placeholder summary gets replaced automatically
+    ses_out2 = create_session(db_file, SessionCreate(mode="outgoing"))
+    ctx2 = SessionToolContext(session=ses_out2, settings=settings)
+    ho_gen, _ = dispatch_tool_call(
+        "generate_handover",
+        {"summary": "Shift handover summary based on current activity."},
+        ctx2,
+    )
+    assert "System 12 not booting" in ho_gen["output"]["summary"]

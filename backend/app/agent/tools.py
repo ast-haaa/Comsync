@@ -5,6 +5,7 @@ import logging
 import re
 from typing import Any, Literal
 import unicodedata
+from zoneinfo import ZoneInfo
 
 from google.genai import types
 
@@ -15,7 +16,7 @@ from app.models import (
     TaskPriority,
     TaskStatus,
 )
-from app.schemas import PendingActionResponse, SessionResponse, TaskCreate, TaskUpdate
+from app.schemas import PendingActionResponse, SessionResponse, TaskCreate, TaskResponse, TaskUpdate
 from app.services import (
     ConflictError,
     NotFoundError,
@@ -534,16 +535,22 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="generate_handover",
             description=(
-                "Validate and stage a structured shift handover snapshot grounded in live SQLite "
-                "tasks as a pending proposal (does NOT persist yet). Call list_tasks first if current "
-                "tasks are not yet in context, then call this BEFORE asking confirmation to save."
+                "Automatically generate and stage a structured shift handover snapshot from live "
+                "SQLite tasks and session context as a pending proposal (does NOT persist yet). "
+                "Never ask the user to write or provide the summary. Call this immediately when "
+                "asked to create or generate a handover summary, then present the returned summary "
+                "for explicit user confirmation."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "summary": types.Schema(
                         type=types.Type.STRING,
-                        description="Concise factual summary naming specific open/completed tasks and deadlines.",
+                        description=(
+                            "Optional summary override. Omit or leave blank to let the backend "
+                            "automatically generate a concise summary of pending issues, completed "
+                            "tasks, priorities, and deadlines from live records."
+                        ),
                     ),
                     "created_by": types.Schema(
                         type=types.Type.STRING,
@@ -555,7 +562,6 @@ def get_gemini_tool_declarations() -> list[types.Tool]:
                         description="Open operational questions or follow-ups for the next shift.",
                     ),
                 },
-                required=["summary"],
             ),
         ),
         types.FunctionDeclaration(
@@ -640,6 +646,91 @@ def _normalize_create_task_item(raw_item: dict[str, Any]) -> dict[str, Any]:
         normalized["priority"] = TaskPriority.LOW.value
 
     return normalized
+
+
+def _format_local_due(task: TaskResponse, tz_name: str) -> str | None:
+    """Format a task deadline concisely in the configured local timezone."""
+    if task.due_at is None:
+        return None
+    local_dt = task.due_at.astimezone(ZoneInfo(tz_name))
+    day_part = local_dt.strftime("%d %b").lstrip("0")
+    time_part = local_dt.strftime("%I:%M %p").lstrip("0")
+    return f"{day_part}, {time_part}"
+
+
+def _is_generic_handover_summary(
+    raw_summary: str,
+    live_tasks: list[TaskResponse],
+) -> bool:
+    """Detect blank or placeholder handover summaries that lack real task specifics."""
+    cleaned = raw_summary.strip()
+    if len(cleaned) < 2:
+        return True
+    if not live_tasks:
+        return False
+
+    lowered = cleaned.lower()
+    mentions_any_task = any(
+        (t.title and t.title.lower() in lowered)
+        or (t.location and t.location.lower() in lowered)
+        or (t.asset_identifier and t.asset_identifier.lower() in lowered)
+        for t in live_tasks
+    )
+    if mentions_any_task:
+        return False
+
+    generic_markers = (
+        "shift handover summary",
+        "handover summary",
+        "summary based on",
+        "shift activity",
+        "current task status",
+        "shift summary",
+    )
+    return len(cleaned) < 90 or any(marker in lowered for marker in generic_markers)
+
+
+def _build_automatic_handover_summary(
+    live_tasks: list[TaskResponse],
+    tz_name: str,
+    *,
+    session_name: str | None = None,
+) -> str:
+    """Build a concise factual handover summary from live tasks, priorities, and deadlines."""
+    pending = [t for t in live_tasks if t.status != TaskStatus.RESOLVED]
+    completed = [t for t in live_tasks if t.status == TaskStatus.RESOLVED]
+
+    if not live_tasks:
+        by_clause = f" by {session_name}" if session_name else ""
+        return f"No pending or completed operational tasks recorded in this shift{by_clause}."
+
+    parts: list[str] = []
+    if pending:
+        pending_labels: list[str] = []
+        for task in pending[:5]:
+            details = [task.location]
+            if task.asset_identifier:
+                details.append(task.asset_identifier)
+            details.append(f"{task.priority.value} priority")
+            due_str = _format_local_due(task, tz_name)
+            if due_str:
+                details.append(f"due {due_str}")
+            pending_labels.append(f"{task.title} ({', '.join(details)})")
+        more_pending = f", plus {len(pending) - 5} more" if len(pending) > 5 else ""
+        noun = "issue" if len(pending) == 1 else "issues"
+        parts.append(f"{len(pending)} pending {noun}: {'; '.join(pending_labels)}{more_pending}.")
+    else:
+        parts.append("No pending issues.")
+
+    if completed:
+        completed_labels = [
+            f"{t.title} ({t.location})" for t in completed[:3]
+        ]
+        more_done = f", plus {len(completed) - 3} more" if len(completed) > 3 else ""
+        noun = "task" if len(completed) == 1 else "tasks"
+        parts.append(f"{len(completed)} completed {noun}: {'; '.join(completed_labels)}{more_done}.")
+
+    return " ".join(parts)
 
 
 def _check_existing_pending(
@@ -1010,27 +1101,45 @@ def dispatch_tool_call(
             )
 
         if name == "generate_handover":
-            summary = str(args.get("summary") or "").strip()
-            if len(summary) < 2:
-                raise ValidationDomainError("Handover summary cannot be blank.")
-
             raw_questions = args.get("unresolved_questions") or []
             if not isinstance(raw_questions, list):
                 raise ValidationDomainError("unresolved_questions must be a list of strings.")
 
             live_tasks = list_tasks(db_path)
-            pending_count = sum(1 for t in live_tasks if t.status != TaskStatus.RESOLVED)
-            completed_count = sum(1 for t in live_tasks if t.status == TaskStatus.RESOLVED)
+            pending_tasks = [t for t in live_tasks if t.status != TaskStatus.RESOLVED]
+            completed_tasks = [t for t in live_tasks if t.status == TaskStatus.RESOLVED]
+
+            raw_summary = str(args.get("summary") or "").strip()
+            created_by = args.get("created_by") or ctx.session.display_name
+            if _is_generic_handover_summary(raw_summary, live_tasks):
+                summary = _build_automatic_handover_summary(
+                    live_tasks,
+                    ctx.settings.app_timezone,
+                    session_name=created_by,
+                )
+            else:
+                summary = raw_summary
+
+            def _preview(task: TaskResponse) -> dict[str, Any]:
+                return {
+                    "id": task.id,
+                    "title": task.title,
+                    "location": task.location,
+                    "asset_identifier": task.asset_identifier,
+                    "priority": task.priority.value,
+                    "status": task.status.value,
+                    "due_at_local": _format_local_due(task, ctx.settings.app_timezone),
+                }
 
             payload_dict = {
-                "created_by": args.get("created_by") or ctx.session.display_name,
+                "created_by": created_by,
                 "summary": summary,
                 "unresolved_questions": [
                     str(q).strip() for q in raw_questions if str(q).strip()
                 ],
                 "task_counts": {
-                    "pending": pending_count,
-                    "completed": completed_count,
+                    "pending": len(pending_tasks),
+                    "completed": len(completed_tasks),
                 },
             }
             reused, blocked = _check_existing_pending(
@@ -1059,11 +1168,15 @@ def dispatch_tool_call(
                     "output": {
                         "status": "awaiting_confirmation",
                         "proposal_id": proposal.proposal_id,
+                        "summary": summary,
                         "task_counts": payload_dict["task_counts"],
+                        "pending_tasks": [_preview(t) for t in pending_tasks],
+                        "completed_tasks": [_preview(t) for t in completed_tasks],
                         "already_proposed": not is_new,
                         "message": (
-                            "Handover snapshot prepared. Ask the user once to confirm saving the "
-                            "handover record."
+                            "Handover summary generated and displayed to the user for confirmation. "
+                            "Present the pending issues, completed work, priorities, and deadlines "
+                            "concisely in the user's active language and ask once to confirm saving."
                             if is_new
                             else "Handover proposal is already pending; do not re-ask repeatedly."
                         ),

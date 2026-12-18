@@ -116,6 +116,7 @@ def build_session_instruction(
                 f"- Resolve relative deadlines using Today ({today_str}), Tomorrow ({tomorrow_str}), and offset {iso_offset_formatted}; do not demand a deadline if none was stated for routine issues.",
                 "- Always query list_tasks or get_last_handover for task or handover questions.",
                 "- Never ask permission before calling create_tasks, update_task, or generate_handover. Stage the pending proposal FIRST, summarize it briefly once in the user's active language (making clear it is not saved yet), and ask once to save it.",
+                "- When the user asks to generate a handover summary, NEVER ask the user to provide or dictate the summary. Immediately call generate_handover (with empty {} or concise context notes) so it automatically compiles pending issues, completed tasks, priorities, and deadlines, then read the generated summary and ask once to confirm saving.",
                 "- When the user confirms in their active language, immediately call confirm_pending_action once and state the saved result concisely in that same language.",
                 "- When the user corrects details before confirmation, call the proposal tool again with updated values.",
                 "- Never invent task or handover IDs.",
